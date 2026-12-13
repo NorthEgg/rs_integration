@@ -37,6 +37,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.TagParser;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraftforge.common.crafting.CompoundIngredient;
@@ -52,6 +53,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -212,6 +214,30 @@ public final class PurePlanGraphAdapter {
             }
         }
         return shortages;
+    }
+
+    /**
+     * 规划器因显式配方约束（「仅使用库存」/强制配方）拒绝扩展来源供料的缺料键。
+     * 与求解器的 {@code hasExplicitRecipeChoice} 同口径：任一候选变体被约束即约束
+     * 整个需求。失败计划对这些缺料不得标注「EMC 可补」，否则与缺料判定自相矛盾。
+     */
+    public static Set<IngredientKey> explicitlyConstrainedShortages(
+            PureRecipePlanner.Result result,
+            PlanningPreferences preferences,
+            Map<ResourceLocation, ResourceLocation> forcedRecipes) {
+        if (result.missing().isEmpty()) return Set.of();
+        Set<IngredientKey> constrained = new LinkedHashSet<>();
+        for (IngredientRef demand : result.missing()) {
+            for (MaterialRef alternative : demand.alternatives()) {
+                if (preferences.isNoRecipe(alternative)
+                        || forcedRecipes != null && !forcedRecipes.isEmpty()
+                                && ForcedRecipeGraphProjector.forcedRecipeFor(alternative, forcedRecipes) != null) {
+                    constrained.add(IngredientKey.of(stack(demand.alternatives().get(0))));
+                    break;
+                }
+            }
+        }
+        return constrained;
     }
 
     private static ItemStack stack(MaterialRef material) {

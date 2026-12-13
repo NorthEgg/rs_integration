@@ -6,8 +6,10 @@ import javax.annotation.Nullable;
 import java.util.Objects;
 
 /** 一个输出材料对应的类型化配方选择。 */
-public sealed interface RecipeChoice permits RecipeChoice.Normal, RecipeChoice.NoRecipe {
+public sealed interface RecipeChoice permits RecipeChoice.Normal, RecipeChoice.NoRecipe,
+        RecipeChoice.DirectBuy {
     ResourceLocation NO_RECIPE_ID = new ResourceLocation("rs_integration", "no_recipe");
+    ResourceLocation DIRECT_BUY_ID = new ResourceLocation("rs_integration", "direct_buy");
 
     String serialize();
 
@@ -17,14 +19,15 @@ public sealed interface RecipeChoice permits RecipeChoice.Normal, RecipeChoice.N
         ResourceLocation id = ResourceLocation.tryParse(value);
         if (id == null) return null;
         if (NO_RECIPE_ID.equals(id)) return NoRecipe.INSTANCE;
+        if (DIRECT_BUY_ID.equals(id)) return DirectBuy.INSTANCE;
         return new Normal(id);
     }
 
     record Normal(ResourceLocation recipeId) implements RecipeChoice {
         public Normal {
             Objects.requireNonNull(recipeId, "recipeId");
-            if (NO_RECIPE_ID.equals(recipeId)) {
-                throw new IllegalArgumentException("no_recipe must use NoRecipe");
+            if (NO_RECIPE_ID.equals(recipeId) || DIRECT_BUY_ID.equals(recipeId)) {
+                throw new IllegalArgumentException("sentinel choice must use the dedicated instance");
             }
         }
 
@@ -40,6 +43,16 @@ public sealed interface RecipeChoice permits RecipeChoice.Normal, RecipeChoice.N
         @Override
         public String serialize() {
             return NO_RECIPE_ID.toString();
+        }
+    }
+
+    /** 「直接兑换」：跳过该物品的制作路线，直接按扩展来源（EMC）兑换。 */
+    enum DirectBuy implements RecipeChoice {
+        INSTANCE;
+
+        @Override
+        public String serialize() {
+            return DIRECT_BUY_ID.toString();
         }
     }
 }

@@ -26,7 +26,8 @@ public final class PendingMaterialChoice {
         if (requested.isEmpty()) ingredients.remove(key);
         else ingredients.put(key, requested);
         return new CraftingPlanPreferences.Snapshot(stored.outputDestination(), stored.recipeChoices(),
-                ingredients, stored.excludedRecipes(), stored.materialSources());
+                ingredients, stored.excludedRecipes(), stored.materialSources(), stored.budgetEscalation(),
+                stored.autoSellLeftovers());
     }
 
     void rollback(Map<String, ItemStack> locks) {

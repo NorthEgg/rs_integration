@@ -1,8 +1,11 @@
 package com.huanghuang.rsintegration.crafting.planning;
+import com.huanghuang.rsintegration.crafting.RegisteredMaterialSources.Share;
+import com.huanghuang.rsintegration.crafting.DeepPlanningFixture;
 
 import com.huanghuang.rsintegration.config.PurePlannerLimits;
 import com.huanghuang.rsintegration.crafting.consumption.DemandRole;
 import com.huanghuang.rsintegration.crafting.consumption.IngredientSpec;
+import com.huanghuang.rsintegration.crafting.model.IngredientKey;
 import com.huanghuang.rsintegration.crafting.model.MachineSlotBinding;
 import com.huanghuang.rsintegration.crafting.model.StackKey;
 import com.huanghuang.rsintegration.crafting.plan.RecipeChoice;
@@ -55,6 +58,9 @@ class PureRecipePlannerTest extends BootstrapTest {
         return new ImmutableRecipeGraph(byOut);
     }
     private static ImmutableRecipeGraph emptyGraph() { return new ImmutableRecipeGraph(Map.of()); }
+    private static MaterialRef minecraftMaterial(String path) { return mc(path); }
+    private static IngredientRef ingredient(MaterialRef material, long count) { return req(material, count); }
+    private static RecipeNode recipe(String id, MaterialRef output, int count, IngredientRef... inputs) { return rec(id, output, count, inputs); }
     private static long execs(Result r, RecipeNode rec) { return r.steps().stream().filter(s -> s.recipeId().equals(rec.recipeId())).mapToLong(PlannedStep::batches).sum(); }
 
     @Test void singleVariantSlotCombinesStockAndProductionAndBacktracksAcrossVariants() {
@@ -78,21 +84,480 @@ class PureRecipePlannerTest extends BootstrapTest {
         assertEquals(Status.SEARCH_LIMIT, lim.status()); assertTrue(lim.missing().isEmpty());
     }
 
-    @Test void independentMachinePortsAndExactLocksSurviveGraphReplay() {
-        MaterialRef oak = mc("oak_planks"), birch = mc("birch_planks");
-        var slot = new IngredientRef(List.of(oak, birch), 2, NbtMatchMode.ANY).withSlotBinding(MachineSlotBinding.SHARED_BUFFER);
-        MaterialRef locked = new MaterialRef(oak.itemId(), "{variant:1}"), comp = new MaterialRef(oak.itemId(), "{variant:2}");
-        ItemStack lSt = new ItemStack(Items.OAK_PLANKS), cSt = new ItemStack(Items.OAK_PLANKS);
-        lSt.getOrCreateTag().putInt("variant", 1); cSt.getOrCreateTag().putInt("variant", 2);
-        var mcStock = Map.of(StackKey.of(new ItemStack(Items.BIRCH_PLANKS), true), 2L, StackKey.of(lSt, true), 2L, StackKey.of(cSt, true), 1L);
-        var lock = new IngredientRef(List.of(locked), 2, NbtMatchMode.EXACT).withSlotBinding(MachineSlotBinding.SHARED_BUFFER);
-        var res = PureRecipePlanner.resolve(emptyGraph(), Map.of(locked, 2, birch, 2, comp, 1), List.of(slot, lock), 10);
-        assertTrue(res.feasible(), res.toString());
-        var g = PurePlanGraphAdapter.toInputGraph(res, mcStock, List.of());
-        assertEquals(2, g.rootDemands().size()); assertEquals(Items.BIRCH_PLANKS, g.rootDemands().get(0).displayHint().getItem());
-        assertEquals(lSt.getTag(), g.rootDemands().get(1).displayHint().getTag());
-        assertEquals(MachineSlotBinding.SHARED_BUFFER, g.rootDemands().get(1).slotBinding());
-        assertFalse(PureRecipePlanner.resolve(emptyGraph(), Map.of(comp, 2), List.of(lock), 10).feasible());
+    @Test
+    void unpackingRecipeIsDroppedBeforeItCanLoopBackIntoItsOwnPacking() {
+        // 9 个钻石 ↔ 1 个钻石块：没有方块库存或报价时，拆块必然绕回“9 个钻石”，
+        // 应在展开前丢弃，而不是在递归深处靠访问集截断。
+        var gem = minecraftMaterial("diamond");
+        var block = minecraftMaterial("diamond_block");
+        var packing = recipe("pack_block", block, 1, ingredient(gem, 9));
+        var unpacking = recipe("unpack_block", gem, 9, ingredient(block, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(gem, List.of(unpacking), block, List.of(packing)));
+
+        // 带扩展来源（报价里没有方块）时才会提前丢弃；无报价路径保持原样。
+        var quote = DeepPlanningFixture.sharedOffers(ResourceLocation.parse("test:cycle_probe"), 100, 1, Items.DIRT);
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(gem, 4)),
+                10, 500, 100, Long.MAX_VALUE, Set.of(), Map.of(),
+                PlanningPreferences.empty(), false, quote);
+
+        assertFalse(result.feasible());
+        assertEquals(PureRecipePlanner.FailureReason.MISSING_INPUTS, result.failureReason());
+        assertFalse(result.missing().isEmpty(), "应直接报告缺料，而不是拆合回路：" + result.missing());
+        assertTrue(result.steps().isEmpty(), "拆块路线应在展开前被丢弃：" + result.steps());
+
+        // 方块有库存时拆块仍是合法来源，不能被提前丢弃。
+        var stocked = PureRecipePlanner.resolve(graph, Map.of(block, 1), List.of(ingredient(gem, 4)), 10);
+        assertTrue(stocked.feasible(), stocked.toString());
+        assertEquals(List.of(new PureRecipePlanner.PlannedStep(unpacking.recipeId(), 1)), stocked.steps());
+    }
+
+    @Test
+    void quotedBlockKeepsTheUnpackingRouteInsteadOfReportingAMissingMaterial() {
+        // 方块能在扩展来源买到时，拆块是合法路线：不能因为“拆合回路”把它丢掉，
+        // 否则界面会把可购买的物品显示成缺料、合成树也会缺少子分支。
+        var gem = minecraftMaterial("diamond");
+        var block = minecraftMaterial("diamond_block");
+        var packing = recipe("pack_block", block, 1, ingredient(gem, 9));
+        var unpacking = recipe("unpack_block", gem, 9, ingredient(block, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(gem, List.of(unpacking), block, List.of(packing)));
+        var quote = DeepPlanningFixture.sharedOffers(ResourceLocation.parse("test:emc"), 100, 1, Items.DIAMOND_BLOCK);
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(gem, 4)),
+                10, 500, 100, Long.MAX_VALUE, Set.of(), Map.of(),
+                PlanningPreferences.empty(), false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        assertEquals(List.of(new PureRecipePlanner.PlannedStep(unpacking.recipeId(), 1)), result.steps());
+    }
+
+    @Test
+    void equallyPricedBlockDropsTheZeroGainUnpackingLoop() {
+        // 方块报价单价 = 拆块产出数量 × 内容物单价（如红石 9:1 双向换算）时，
+        // 「买内容物→压块→拆块」是零收益绕圈：制作优先策略下每次都会组装出这种计划。
+        // 等价或更贵的方块报价应在展开前丢弃拆块候选，需求直接由报价满足；
+        // 方块更便宜（拆块有收益）时仍是合法路线。
+        var gem = minecraftMaterial("diamond");
+        var block = minecraftMaterial("diamond_block");
+        var packing = recipe("pack_block", block, 1, ingredient(gem, 9));
+        var unpacking = recipe("unpack_block", gem, 9, ingredient(block, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(gem, List.of(unpacking), block, List.of(packing)));
+
+        var equalQuote = DeepPlanningFixture.pricedOffers(ResourceLocation.parse("test:emc"), 1_000_000L,
+                Map.of(Items.DIAMOND, 1L, Items.DIAMOND_BLOCK, 9L));
+        var dropped = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(gem, 4)),
+                10, 500, 100, Long.MAX_VALUE, Set.of(), Map.of(),
+                PlanningPreferences.empty(), false, equalQuote);
+        assertTrue(dropped.feasible(), dropped.toString());
+        assertTrue(dropped.steps().isEmpty(), "零收益拆块应被丢弃，直接买内容物：" + dropped.steps());
+
+        var cheapBlockQuote = DeepPlanningFixture.pricedOffers(ResourceLocation.parse("test:emc"), 1_000_000L,
+                Map.of(Items.DIAMOND, 9L, Items.DIAMOND_BLOCK, 9L));
+        var kept = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(gem, 4)),
+                10, 500, 100, Long.MAX_VALUE, Set.of(), Map.of(),
+                PlanningPreferences.empty(), false, cheapBlockQuote);
+        assertTrue(kept.feasible(), kept.toString());
+        assertEquals(List.of(new PureRecipePlanner.PlannedStep(unpacking.recipeId(), 1)), kept.steps());
+    }
+
+    @Test
+    void multiSlotPackingPatternIsCountedAsWholeBatchWhenDroppingUnpacking() {
+        // 原版 3x3 压块 pattern 展开后是 9 个独立的单件输入端口；压一批块的
+        // 真实消耗是全部自输入格之和（9）。若只取第一格（1 件）会误判成净放大，
+        // 1:9 拆块在「净放大保留」静默出口被保留，组装出成对零收益步骤
+        // （实测钻石/永恒燃料/暗物质/prefab 压缩石链全部因此绕圈且探针零触发）。
+        var gem = minecraftMaterial("diamond");
+        var block = minecraftMaterial("diamond_block");
+        List<IngredientRef> packingInputs = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            packingInputs.add(ingredient(gem, 1));
+        }
+        var packing = new RecipeNode(id("pack_pattern"), block, 1, packingInputs);
+        var unpacking = recipe("unpack_block", gem, 9, ingredient(block, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(gem, List.of(unpacking), block, List.of(packing)));
+
+        var equalQuote = DeepPlanningFixture.pricedOffers(ResourceLocation.parse("test:emc"), 1_000_000L,
+                Map.of(Items.DIAMOND, 1L, Items.DIAMOND_BLOCK, 9L));
+        var dropped = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(gem, 4)),
+                10, 500, 100, Long.MAX_VALUE, Set.of(), Map.of(),
+                PlanningPreferences.empty(), false, equalQuote);
+        assertTrue(dropped.feasible(), dropped.toString());
+        assertTrue(dropped.steps().isEmpty(),
+                "9 格压块 pattern 下的等价拆合对应与单端口一样被丢弃：" + dropped.steps());
+    }
+
+    @Test
+    void tagSlotPackingDropsUnpackingWhenWantedIsCheapestQuotedVariant() {
+        // prefab 压缩石实测：压块配方输入是 15 变体石头标签槽（含 minecraft:stone），
+        // 「整槽全为本材料」的自输入判定漏判成「均非自输入」→ 拆块保留 →
+        // 制作优先组装出「买 9 石头→压块→拆块」零收益绕圈。标签槽包含本材料、
+        // 且本材料就是该槽位可购买变体中报价最低的（规划器按报价选变体压块）时，
+        // 回路必然用本材料成环，应与单材料槽一样在展开前丢弃。
+        var stone = minecraftMaterial("stone");
+        var sibling = minecraftMaterial("andesite");
+        var block = minecraftMaterial("cobblestone");
+        List<IngredientRef> packingInputs = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            packingInputs.add(new IngredientRef(List.of(stone, sibling), 1));
+        }
+        var packing = new RecipeNode(id("pack_tag"), block, 1, packingInputs);
+        var unpacking = recipe("unpack_block", stone, 9, ingredient(block, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(stone, List.of(unpacking), block, List.of(packing)));
+
+        var equalQuote = DeepPlanningFixture.pricedOffers(ResourceLocation.parse("test:emc"), 1_000_000L,
+                Map.of(Items.STONE, 1L, Items.ANDESITE, 1L, Items.COBBLESTONE, 9L));
+        var dropped = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(stone, 4)),
+                10, 500, 100, Long.MAX_VALUE, Set.of(), Map.of(),
+                PlanningPreferences.empty(), false, equalQuote);
+        assertTrue(dropped.feasible(), dropped.toString());
+        assertTrue(dropped.steps().isEmpty(),
+                "标签槽压块且本材料报价最低时，等价拆合对同样必须被丢弃：" + dropped.steps());
+    }
+
+    @Test
+    void cheaperSiblingKeepsUnpackingAsCrossVariantAmplification() {
+        // 同槽存在更便宜的兄弟变体时，规划器会改用兄弟压块，
+        // 「买便宜变体→压块→拆块」是合法跨变体放大，拆块候选必须保留。
+        var stone = minecraftMaterial("stone");
+        var sibling = minecraftMaterial("andesite");
+        var block = minecraftMaterial("cobblestone");
+        List<IngredientRef> packingInputs = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            packingInputs.add(new IngredientRef(List.of(stone, sibling), 1));
+        }
+        var packing = new RecipeNode(id("pack_tag"), block, 1, packingInputs);
+        var unpacking = recipe("unpack_block", stone, 9, ingredient(block, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(stone, List.of(unpacking), block, List.of(packing)));
+
+        // 石头 2、安山岩 1：买 9 安山岩压块再拆成 9 石头是净收益路线。
+        var cheapSiblingQuote = DeepPlanningFixture.pricedOffers(ResourceLocation.parse("test:emc"), 1_000_000L,
+                Map.of(Items.STONE, 2L, Items.ANDESITE, 1L, Items.COBBLESTONE, 9L));
+        var amplified = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(stone, 4)),
+                10, 500, 100, Long.MAX_VALUE, Set.of(), Map.of(),
+                PlanningPreferences.empty(), false, cheapSiblingQuote);
+        assertTrue(amplified.feasible(), amplified.toString());
+        assertEquals(List.of(
+                        new PureRecipePlanner.PlannedStep(packing.recipeId(), 1),
+                        new PureRecipePlanner.PlannedStep(unpacking.recipeId(), 1)),
+                amplified.steps(),
+                "更便宜的兄弟变体应使压块→拆块作为合法放大路线被保留");
+    }
+
+    @Test
+    void intermediateMaterialsAreCraftedBeforeQuotedBuying() {
+        // 制作优先：中间材料有配方时先递归合成，扩展来源（EMC）只补缺原料。
+        // 若在制作前买断中间材料，合成树里永远不会出现前置合成子分支。
+        var raw = new MaterialRef(new ResourceLocation("minecraft:iron_ore"), "");
+        var intermediate = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var product = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var target = new RecipeNode(id("target"), product, 1,
+                List.of(new IngredientRef(List.of(intermediate), 2)));
+        var smelting = new RecipeNode(id("smelt"), intermediate, 1, List.of(new IngredientRef(List.of(raw), 1)));
+        var graph = new ImmutableRecipeGraph(Map.of(product, List.of(target), intermediate, List.of(smelting)));
+        var source = id("emc");
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1, Items.IRON_INGOT, Items.IRON_ORE);
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), target.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(product), Map.of(),
+                PlanningPreferences.empty(), false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        assertEquals(List.of(new PureRecipePlanner.PlannedStep(smelting.recipeId(), 2)), result.steps());
+        var shares = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream()).toList();
+        assertEquals(List.of(new Share(source, new StackKey(Items.IRON_ORE, null), 2)), shares);
+    }
+
+    @Test
+    void noRecipeChoiceStillBlocksQuotedFallback() {
+        // 「仅使用库存」是硬约束：原料无库存且玩家明确禁止合成时，保持缺料而不动用报价。
+        var iron = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var product = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var target = new RecipeNode(id("target"), product, 1, List.of(new IngredientRef(List.of(iron), 1)));
+        var graph = new ImmutableRecipeGraph(Map.of(product, List.of(target)));
+        var quote = DeepPlanningFixture.sharedOffers(id("emc"), 10, 1, Items.IRON_INGOT);
+        var preferences = new PlanningPreferences(
+                Map.of(PlanningPreferences.preferenceKey(iron).toString(), RecipeChoice.NoRecipe.INSTANCE),
+                Map.of(), Set.of());
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), target.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(product), Map.of(),
+                preferences, false, quote);
+
+        assertFalse(result.feasible());
+        assertEquals(PureRecipePlanner.FailureReason.MISSING_INPUTS, result.failureReason());
+        assertFalse(result.missing().isEmpty(), "「仅使用库存」的需求不应被报价补足：" + result.missing());
+
+        // 失败计划的「EMC 可补」标注依赖同一口径的约束判定：被约束挡住的缺料
+        // 必须被识别出来，未约束的缺料不得误标。
+        var shortages = PurePlanGraphAdapter.previewShortages(result, Map.of());
+        assertTrue(shortages.containsKey(IngredientKey.of(new ItemStack(Items.IRON_INGOT))),
+                "缺料行应包含被约束的物品：" + shortages);
+        assertEquals(Set.of(IngredientKey.of(new ItemStack(Items.IRON_INGOT))),
+                PurePlanGraphAdapter.explicitlyConstrainedShortages(result, preferences, Map.of()));
+    }
+
+    @Test
+    void directBuySkipsCraftingAndUsesQuotedSupply() {
+        // 「直接兑换」约束：跳过该物品的制作路线，直接按扩展来源（EMC）兑换；
+        // 与「仅使用库存」不同，报价仍然放行。缺料口径上不算显式约束缺料
+        //（失败计划的「EMC 可补」徽标依赖这一点）。
+        var raw = new MaterialRef(new ResourceLocation("minecraft:iron_ore"), "");
+        var intermediate = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var product = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var target = new RecipeNode(id("target"), product, 1,
+                List.of(new IngredientRef(List.of(intermediate), 2)));
+        var smelting = new RecipeNode(id("smelt"), intermediate, 1, List.of(new IngredientRef(List.of(raw), 1)));
+        var graph = new ImmutableRecipeGraph(Map.of(product, List.of(target), intermediate, List.of(smelting)));
+        var source = id("emc");
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1, Items.IRON_INGOT);
+        var preferences = new PlanningPreferences(
+                Map.of(PlanningPreferences.preferenceKey(intermediate).toString(), RecipeChoice.DirectBuy.INSTANCE),
+                Map.of(), Set.of());
+        assertTrue(preferences.isDirectBuy(intermediate));
+        assertFalse(preferences.isNoRecipe(intermediate));
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), target.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(product), Map.of(),
+                preferences, false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        assertTrue(result.steps().isEmpty(), "直接兑换不应出现制作步骤：" + result.steps());
+        var shares = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream()).toList();
+        assertEquals(List.of(new Share(source, new StackKey(Items.IRON_INGOT, null), 2)), shares);
+        // 失败口径：直接兑换不是「拒绝供料」的显式约束，约束集必须为空。
+        assertTrue(PurePlanGraphAdapter.explicitlyConstrainedShortages(result, preferences, Map.of()).isEmpty());
+    }
+
+    @Test
+    void directBuyAllowsQuotingCatalystDemands() {
+        // 催化需求（配方中不消耗、只要求持有）缺省不报价（催化/仅供给优先借库存）；
+        // 但「直接兑换」是玩家的显式购买指令，必须放行报价——否则被约束跳过制作的
+        // 催化材料（实测贤者之石）既不能制作也不能购买，永远缺料并连累整分支回滚。
+        var raw = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var tool = new MaterialRef(new ResourceLocation("minecraft:stick"), "");
+        var product = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        IngredientRef tools = new IngredientRef(List.of(tool), 2,
+                NbtMatchMode.EXACT, DemandRole.CATALYST);
+        var target = new RecipeNode(id("target"), product, 1,
+                List.of(new IngredientRef(List.of(raw), 1), tools));
+        var graph = new ImmutableRecipeGraph(Map.of(product, List.of(target)));
+        var source = id("emc");
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1, Items.STICK);
+        var preferences = new PlanningPreferences(
+                Map.of(PlanningPreferences.preferenceKey(tool).toString(), RecipeChoice.DirectBuy.INSTANCE),
+                Map.of(), Set.of());
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(raw, 1L), target.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(product), Map.of(),
+                preferences, false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        assertTrue(result.steps().isEmpty(), "催化材料直接兑换不应出现制作步骤：" + result.steps());
+        var shares = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream()).toList();
+        assertEquals(List.of(new Share(source, new StackKey(Items.STICK, null), 2)), shares);
+
+        // 无直接兑换时催化需求维持缺省语义：不报价，缺料上报。
+        var blocked = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(raw, 1L), target.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(product), Map.of(),
+                PlanningPreferences.empty(), false, quote);
+        assertFalse(blocked.feasible());
+    }
+
+    @Test
+    void directBuyWithoutQuoteFallsBackToCrafting() {
+        // 直接兑换只在物品确有扩展来源报价时才跳过制作：无报价物品（实测转化桌）
+        // 回退正常制作，不能既不能做也不能买、把整条链拖失败。
+        var raw = new MaterialRef(new ResourceLocation("minecraft:iron_ore"), "");
+        var intermediate = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var product = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var target = new RecipeNode(id("target"), product, 1,
+                List.of(new IngredientRef(List.of(intermediate), 2)));
+        var smelting = new RecipeNode(id("smelt"), intermediate, 1, List.of(new IngredientRef(List.of(raw), 1)));
+        var graph = new ImmutableRecipeGraph(Map.of(product, List.of(target), intermediate, List.of(smelting)));
+        var source = id("emc");
+        // 报价只覆盖铁矿石，铁锭（直接兑换的目标）没有任何报价。
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1, Items.IRON_ORE);
+        var preferences = new PlanningPreferences(
+                Map.of(PlanningPreferences.preferenceKey(intermediate).toString(), RecipeChoice.DirectBuy.INSTANCE),
+                Map.of(), Set.of());
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), target.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(product), Map.of(),
+                preferences, false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        assertEquals(List.of(new PureRecipePlanner.PlannedStep(smelting.recipeId(), 2)), result.steps(),
+                "无报价的直接兑换应回退正常制作：" + result.steps());
+        var shares = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream()).toList();
+        assertEquals(List.of(new Share(source, new StackKey(Items.IRON_ORE, null), 2)), shares);
+    }
+
+    @Test
+    void savedPreferredRecipeNoLongerBlocksQuotedFallback() {
+        // 保存过偏好配方只是排序提示：制作路线失败后由扩展来源兜底补缺，
+        // 而不是因历史选择永久判缺料（制作失败 → EMC 购买成品）。
+        var iron = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var gold = new MaterialRef(new ResourceLocation("minecraft:gold_ingot"), "");
+        var product = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var target = new RecipeNode(id("target"), product, 1, List.of(new IngredientRef(List.of(iron), 1)));
+        var failing = new RecipeNode(id("needs_gold"), iron, 1, List.of(new IngredientRef(List.of(gold), 10)));
+        var graph = new ImmutableRecipeGraph(Map.of(product, List.of(target), iron, List.of(failing)));
+        var source = id("emc");
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1, Items.IRON_INGOT);
+        var preferences = new PlanningPreferences(
+                Map.of(PlanningPreferences.preferenceKey(iron).toString(), new RecipeChoice.Normal(failing.recipeId())),
+                Map.of(), Set.of());
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), target.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(product), Map.of(),
+                preferences, false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        assertTrue(result.steps().isEmpty());
+        var shares = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream()).toList();
+        assertEquals(List.of(new Share(source, new StackKey(Items.IRON_INGOT, null), 1)), shares);
+    }
+
+    @Test
+    void complexityLimitFallsBackToLeafQuotedSupply() {
+        // 深递归触发搜索预算上限时，扩展报价能覆盖需求就降级重试一次：跳过递归制作，
+        // 全部需求按 库存 → 报价直供 处理，而不是把「无法确认材料是否充足」抛给玩家。
+        var raw = minecraftMaterial("raw_iron");
+        var c1 = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var c2 = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var c3 = new MaterialRef(new ResourceLocation("minecraft:heavy_weighted_pressure_plate"), "");
+        var step1 = recipe("step1", c1, 1, ingredient(raw, 1));
+        var step2 = recipe("step2", c2, 1, ingredient(c1, 1));
+        var step3 = recipe("step3", c3, 1, ingredient(c2, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(
+                c1, List.of(step1), c2, List.of(step2), c3, List.of(step3)));
+        var source = id("emc");
+        // 报价只覆盖最终需求。正常模式沿制作链逐层展开，maxSearchStates=3 的预算
+        // 连第一层分支都走不完（正常模式不可能成功）；降级模式把 c3 当叶子直接购买，
+        // 只需极少状态即可完成，因此 SUCCESS 本身就证明降级重试已生效。
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1,
+                Items.HEAVY_WEIGHTED_PRESSURE_PLATE);
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), List.of(ingredient(c3, 1)),
+                20, 3, 100, Long.MAX_VALUE, Set.of(c3), Map.of(),
+                PlanningPreferences.empty(), false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        assertTrue(result.steps().isEmpty(), "降级模式不应出现制作步骤：" + result.steps());
+        var shares = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream()).toList();
+        assertEquals(List.of(new Share(source, new StackKey(
+                Items.HEAVY_WEIGHTED_PRESSURE_PLATE, null), 1)), shares);
+    }
+
+    @Test
+    void leafQuotedSupplySkipsCraftingSteps() {
+        // 叶子直供模式：所有需求跳过递归制作，报价直接供料，不产生制作步骤。
+        var raw = minecraftMaterial("raw_iron");
+        var c1 = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var c2 = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var c3 = new MaterialRef(new ResourceLocation("minecraft:heavy_weighted_pressure_plate"), "");
+        var step1 = recipe("step1", c1, 1, ingredient(raw, 1));
+        var step2 = recipe("step2", c2, 1, ingredient(c1, 1));
+        var step3 = recipe("step3", c3, 1, ingredient(c2, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(
+                c1, List.of(step1), c2, List.of(step2), c3, List.of(step3)));
+        var source = id("emc");
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1,
+                Items.HEAVY_WEIGHTED_PRESSURE_PLATE);
+
+        var result = PureRecipePlanner.resolveWithSourceStockForTest(graph, Map.of(),
+                List.of(ingredient(c3, 1)), 20, 200, 100, Long.MAX_VALUE, Set.of(c3), Map.of(),
+                PlanningPreferences.empty(), false, quote, true);
+
+        assertTrue(result.feasible(), result.toString());
+        assertTrue(result.steps().isEmpty(), "叶子直供不应展开制作步骤：" + result.steps());
+        var shares = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream()).toList();
+        assertEquals(List.of(new Share(source, new StackKey(
+                Items.HEAVY_WEIGHTED_PRESSURE_PLATE, null), 1)), shares);
+    }
+
+    @Test
+    void leafFallbackStillRespectsStockOnlyChoice() {
+        // 降级模式不解除「仅使用库存」硬约束：同一次规划里，无约束的需求由报价直供，
+        // 命中约束的需求保持缺料上报，玩家可通过「忘记偏好」解除后重算。
+        var raw = minecraftMaterial("raw_iron");
+        var c1 = new MaterialRef(new ResourceLocation("minecraft:iron_ingot"), "");
+        var c2 = new MaterialRef(new ResourceLocation("minecraft:iron_block"), "");
+        var c3 = new MaterialRef(new ResourceLocation("minecraft:heavy_weighted_pressure_plate"), "");
+        var step1 = recipe("step1", c1, 1, ingredient(raw, 1));
+        var step2 = recipe("step2", c2, 1, ingredient(c1, 1));
+        var step3 = recipe("step3", c3, 1, ingredient(c2, 1));
+        var graph = new ImmutableRecipeGraph(Map.of(
+                c1, List.of(step1), c2, List.of(step2), c3, List.of(step3)));
+        var source = id("emc");
+        var quote = DeepPlanningFixture.sharedOffers(source, 10, 1,
+                Items.HEAVY_WEIGHTED_PRESSURE_PLATE, Items.GOLD_INGOT);
+        var gold = new MaterialRef(new ResourceLocation("minecraft:gold_ingot"), "");
+        var preferences = new PlanningPreferences(
+                Map.of(PlanningPreferences.preferenceKey(gold).toString(), RecipeChoice.NoRecipe.INSTANCE),
+                Map.of(), Set.of());
+
+        var result = PureRecipePlanner.resolveWithSourceStockForTest(graph, Map.of(),
+                List.of(ingredient(c3, 1), ingredient(gold, 1)),
+                20, 200, 100, Long.MAX_VALUE, Set.of(c3), Map.of(),
+                preferences, false, quote, true);
+
+        assertFalse(result.feasible(), result.toString());
+        assertEquals(PureRecipePlanner.FailureReason.MISSING_INPUTS, result.failureReason());
+        assertTrue(result.missing().stream().allMatch(demand ->
+                        demand.alternatives().size() == 1
+                                && demand.alternatives().get(0).itemId().equals(gold.itemId())),
+                "缺料应只指向被约束的物品：" + result.missing());
+    }
+
+    @Test
+    void independentMachinePortsAndExactLocksSurviveGraphReplay() {
+        var oak = minecraftMaterial("oak_planks");
+        var birch = minecraftMaterial("birch_planks");
+        var slot = new IngredientRef(List.of(oak, birch), 2, NbtMatchMode.ANY)
+                .withSlotBinding(MachineSlotBinding.SHARED_BUFFER);
+        var locked = new MaterialRef(oak.itemId(), "{variant:1}");
+        var competing = new MaterialRef(oak.itemId(), "{variant:2}");
+        var lockedStack = new ItemStack(Items.OAK_PLANKS);
+        lockedStack.getOrCreateTag().putInt("variant", 1);
+        var competingStack = new ItemStack(Items.OAK_PLANKS);
+        competingStack.getOrCreateTag().putInt("variant", 2);
+        var minecraftStock = Map.of(
+                StackKey.of(new ItemStack(Items.BIRCH_PLANKS), true), 2L,
+                StackKey.of(lockedStack, true), 2L,
+                StackKey.of(competingStack, true), 1L);
+        var empty = new ImmutableRecipeGraph(Map.of());
+        var lock = new IngredientRef(List.of(locked), 2, NbtMatchMode.EXACT)
+                .withSlotBinding(MachineSlotBinding.SHARED_BUFFER);
+        var result = PureRecipePlanner.resolve(empty, Map.of(locked, 2, birch, 2, competing, 1),
+                List.of(slot, lock), 10);
+        assertTrue(result.feasible(), result.toString());
+        var graph = PurePlanGraphAdapter.toInputGraph(result, minecraftStock, List.of());
+        assertEquals(2, graph.rootDemands().size());
+        assertEquals(Items.BIRCH_PLANKS, graph.rootDemands().get(0).displayHint().getItem());
+        assertEquals(lockedStack.getTag(), graph.rootDemands().get(1).displayHint().getTag());
+        assertEquals(MachineSlotBinding.SHARED_BUFFER, graph.rootDemands().get(1).slotBinding());
+        assertFalse(PureRecipePlanner.resolve(empty, Map.of(competing, 2), List.of(lock), 10).feasible());
     }
 
     @Test void separateMachineOperationsAndBufferLoadsCanRebindButWholeBatchCannot() {
@@ -111,7 +576,7 @@ class PureRecipePlannerTest extends BootstrapTest {
         Class<?> searchType = Arrays.stream(PureRecipePlanner.class.getDeclaredClasses()).filter(t -> t.getSimpleName().equals("Search")).findFirst().orElseThrow();
         var ctor = searchType.getDeclaredConstructors()[0]; ctor.setAccessible(true);
         Object search = ctor.newInstance(emptyGraph(), Map.of(), 100, 10000, 256, Long.MAX_VALUE, (LongSupplier) System::nanoTime,
-                Set.of(), Map.of(), PlanningPreferences.empty(), PurePlannerLimits.load(), false, true, false);
+                Set.of(), Map.of(), PlanningPreferences.empty(), PurePlannerLimits.load(), false, true, false, false);
         Class<?> compType = Arrays.stream(PureRecipePlanner.class.getDeclaredClasses()).filter(t -> t.getSimpleName().equals("CompleteRecipeTask")).findFirst().orElseThrow();
         var comp = compType.getDeclaredConstructors()[0]; comp.setAccessible(true);
         Class<?> demType = Arrays.stream(PureRecipePlanner.class.getDeclaredClasses()).filter(t -> t.getSimpleName().equals("DemandTask")).findFirst().orElseThrow();

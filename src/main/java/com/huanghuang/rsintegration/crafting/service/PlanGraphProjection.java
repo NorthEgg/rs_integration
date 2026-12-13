@@ -119,9 +119,35 @@ public final class PlanGraphProjection {
             List<UnresolvedView> unresolved = new ArrayList<>();
             scan(graph.unresolvedDemands()::iterator, missing -> unresolved.add(new UnresolvedView(missing.consumer().nodeId().value(),
                             missing.consumer().index(), missing.displayHint(), missing.quantity())));
-            once(() -> result = new PlanGraphView(graph.version(), nodes, edges, roots, unresolved,
-                    graph.topologicalOrder().stream().map(NodeId::value).toList(),
-                    graph.magicCosts()));
+            // 材质锁/扩展来源报价会把标签配料落到某个具体变体上，需求侧代表堆
+            // （alternatives[0]，如高岭石）可能与实际供料变体（石头）不同。账单按
+            // 分配记账（initial/extensionAmounts 都以供料变体为键），未分配余量与
+            // 根展示若仍用需求代表堆，会把同一份需求拆成两个键：available 漏掉
+            // EMC 供给、missing 虚高，物料总览还把纯外部供给误标为消耗库存。
+            // 这里统一为已分配的供料变体，与树节点 displayStack 同源。
+            once(() -> {
+                Map<Long, ItemStack> allocatedByPort = new HashMap<>();
+                for (EdgeView edge : edges) {
+                    allocatedByPort.put(portKey(edge.consumerNodeId(), edge.consumerPortIndex()), edge.material());
+                }
+                List<UnresolvedView> unifiedUnresolved = new ArrayList<>(unresolved.size());
+                for (UnresolvedView view : unresolved) {
+                    ItemStack allocated = allocatedByPort.get(
+                            portKey(view.consumerNodeId(), view.consumerPortIndex()));
+                    unifiedUnresolved.add(allocated == null ? view
+                            : new UnresolvedView(view.consumerNodeId(), view.consumerPortIndex(),
+                                    allocated, view.quantity()));
+                }
+                List<RootView> suppliedRoots = new ArrayList<>(roots.size());
+                for (RootView root : roots) {
+                    suppliedRoots.add(root.allocations().isEmpty() ? root
+                            : new RootView(root.allocations().get(0).material(), root.quantity(),
+                                    root.unresolvedQuantity(), root.allocations(), root.roleOrdinal()));
+                }
+                result = new PlanGraphView(graph.version(), nodes, edges, suppliedRoots, unifiedUnresolved,
+                        graph.topologicalOrder().stream().map(NodeId::value).toList(),
+                        graph.magicCosts());
+            });
         }
 
         public PlanGraphView result() {
@@ -136,6 +162,10 @@ public final class PlanGraphProjection {
                     producer.outputPort().index());
         }
         return new SourceView(true, -1, -1, ((MaterialSource.InitialPool) source).extensionId());
+    }
+
+    private static long portKey(int nodeId, int portIndex) {
+        return ((long) nodeId << 32) | portIndex;
     }
 
     /** 失败轨迹只生成展示协议，不能传给执行或账本。 */
@@ -202,7 +232,6 @@ public final class PlanGraphProjection {
             long remaining = root.count();
             long missing = 0;
             var allocations = new ArrayList<RootEdgeView>();
-            var display = PurePlanGraphAdapter.displayStack(root.alternatives().get(0));
             while (remaining > 0) {
                 if (cursor == trace.roots().size()) return null;
                 var part = trace.roots().get(cursor++);
@@ -216,7 +245,11 @@ public final class PlanGraphProjection {
                             PurePlanGraphAdapter.displayStack(part.material()), part.quantity()));
                 }
             }
-            roots.add(new RootView(display, root.count(), missing, allocations, root.role().ordinal()));
+            roots.add(new RootView(allocations.isEmpty()
+                    ? PurePlanGraphAdapter.displayStack(root.alternatives().get(0))
+                    // 已结算部分按实际供料变体展示，未分配余量的账单键与之同源。
+                    : allocations.get(0).material(),
+                    root.count(), missing, allocations, root.role().ordinal()));
         }
         if (cursor != trace.roots().size()) return null;
         return new PlanGraphView(CraftPlanGraph.CURRENT_VERSION, nodes, edges, roots, unresolved,

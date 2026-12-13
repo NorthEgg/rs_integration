@@ -161,4 +161,8 @@ public final class NetworkPacketIds {
     public static final int FLUID_CONTAINER_CATALOG_SYNC = 179;
     public static final int DOLL_FLIGHT_STATE = 180;
     public static final int DOLL_VISION_UNLOCK = 181;
+
+    // ── ProjectE sellback (190-199) ────────────────────────────────
+    /** 计划余料一键卖回 ProjectE 换 EMC（C2S）。 */
+    public static final int PROJECTE_SELLBACK = 190;
 }

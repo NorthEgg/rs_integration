@@ -10,6 +10,7 @@ import com.huanghuang.rsintegration.crafting.service.CraftStatusRequestPacket;
 import com.huanghuang.rsintegration.crafting.batch.CraftStatusSyncPacket;
 import com.huanghuang.rsintegration.crafting.service.GenericCraftPacket;
 import com.huanghuang.rsintegration.crafting.service.PrepareIntermediateMaterialsPacket;
+import com.huanghuang.rsintegration.crafting.service.ProjecteSellbackPacket;
 import com.huanghuang.rsintegration.crafting.service.RecipeAvailabilityRequestPacket;
 import com.huanghuang.rsintegration.crafting.batch.RecipeAvailabilityResultPacket;
 import com.huanghuang.rsintegration.crafting.monitor.protocol.MonitorMaterialsRequest;
@@ -137,6 +138,9 @@ public final class CraftNetworkRegistry {
         ch.registerMessage(NetworkPacketIds.MONITOR_NAVIGATION_RESULT, MonitorNavigationResultPacket.class,
                 MonitorNavigationResultPacket::encode, MonitorNavigationResultPacket::decode,
                 MonitorNavigationResultPacket::handle, Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+        ch.registerMessage(NetworkPacketIds.PROJECTE_SELLBACK, ProjecteSellbackPacket.class,
+                ProjecteSellbackPacket::encode, ProjecteSellbackPacket::decode,
+                ProjecteSellbackPacket::handle, Optional.of(NetworkDirection.PLAY_TO_SERVER));
         registered = true;
     }
 }

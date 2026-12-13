@@ -1,6 +1,9 @@
 package com.huanghuang.rsintegration.crafting.runtime;
 import com.huanghuang.rsintegration.crafting.CraftChatNotifier;
 import com.huanghuang.rsintegration.crafting.CraftFluidRecovery;
+import com.huanghuang.rsintegration.crafting.CraftKnowledgeHooks;
+import com.huanghuang.rsintegration.crafting.CraftLeftoverHooks;
+import com.huanghuang.rsintegration.crafting.CraftLeftoverSellbackQueue;
 import com.huanghuang.rsintegration.crafting.recovery.CraftItemRecovery;
 import com.huanghuang.rsintegration.crafting.CraftOutputInterceptor;
 import com.huanghuang.rsintegration.crafting.CraftPlanningRevision;
@@ -124,6 +127,8 @@ import com.huanghuang.rsintegration.util.Diagnostics;
 import com.huanghuang.rsintegration.recipe.ModRecipeHandlers;
 import com.huanghuang.rsintegration.storage.transfer.PlayerUtils;
 import net.minecraft.core.BlockPos;
+import net.minecraft.ChatFormatting;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.resources.ResourceKey;
@@ -131,6 +136,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
@@ -243,6 +249,8 @@ public final class AsyncCraftChain {
      * flushing it never overlaps the ledger refund.
      */
     private final List<ItemStack> committedVirtual = new ArrayList<>();
+    /** 已经交给知识回调的产物身份；同一条链里不会重复学习。 */
+    private final Set<MaterialKey> learnedKnowledge = new HashSet<>();
     private MaterialAccess materialAccess = MaterialAccess.EXTERNAL;
     private ExtractionLedger ledger = materialAccess.newLedger();
     private final CraftLogContext ctx;
@@ -280,6 +288,8 @@ public final class AsyncCraftChain {
     @Nullable
     private IntegrationResourceKey targetResource;
     private OutputDestination outputDestination = OutputDestination.RS_NETWORK;
+    /** 任务收尾是否把中间产物余料经通用回调卖回（如 ProjectE 换 EMC），由客户端偏好下发。 */
+    private boolean autoSellLeftovers;
     @Nullable
     private MachinePreference machinePreference;
 
@@ -726,6 +736,10 @@ public final class AsyncCraftChain {
 
     public void setOutputDestination(@Nullable OutputDestination destination) {
         this.outputDestination = destination == null ? OutputDestination.RS_NETWORK : destination;
+    }
+
+    public void setAutoSellLeftovers(boolean enabled) {
+        this.autoSellLeftovers = enabled;
     }
 
     public void setSupplementalPlanningPreferences(Map<String, String> forcedRecipes,
@@ -3712,6 +3726,28 @@ public final class AsyncCraftChain {
         for (ItemStack vi : virtualInventory) {
             if (!vi.isEmpty()) committedVirtual.add(vi.copy());
         }
+        learnSettledProducts();
+    }
+
+    /**
+     * 把已结算的产物交给可选模组登记知识（例如 ProjectE 的转化知识）。
+     * 只处理本轮新出现的产物身份，且玩家离线时留到下次结算再试。
+     */
+    private void learnSettledProducts() {
+        if (committedVirtual.isEmpty() || !CraftKnowledgeHooks.hasListeners()) return;
+        List<ItemStack> fresh = new ArrayList<>();
+        for (ItemStack stack : committedVirtual) {
+            if (stack.isEmpty() || !learnedKnowledge.add(MaterialKey.of(stack))) continue;
+            fresh.add(stack);
+        }
+        if (fresh.isEmpty()) return;
+        ServerPlayer online = resolvePlayer();
+        if (online == null) {
+            // 离线时撤销登记，等下一次结算再学习。
+            fresh.forEach(stack -> learnedKnowledge.remove(MaterialKey.of(stack)));
+            return;
+        }
+        CraftKnowledgeHooks.notifyCrafted(online, fresh);
     }
 
     /** 终止时只交付已结算产物；离线且存储未接收的部分进入持久恢复队列。 */
@@ -3780,6 +3816,20 @@ public final class AsyncCraftChain {
         magicResourceTaskReservation = null;
     }
 
+    /**
+     * 任务完成消息附加「卖回余料」可点击入口：执行启动时登记的待卖回余料存在
+     * （自动售出关闭场景）时，点击即按清单把背包/存储中的余料卖回换 EMC。
+     */
+    private Component craftCompletedMessageWithSellback(Component message) {
+        CraftLeftoverSellbackQueue.Pending pending = CraftLeftoverSellbackQueue.take(playerId);
+        if (pending == null) return message;
+        return message.copy().append(Component.literal(" ").append(
+                Component.translatable("rsi.projecte.sellback_click").withStyle(style -> style
+                        .withColor(ChatFormatting.AQUA)
+                        .applyFormat(ChatFormatting.UNDERLINE)
+                        .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/rsi_sellback")))));
+    }
+
     private boolean finish(ServerPlayer online) {
         if (!dispatchAllowed.getAsBoolean()) return false;
         if (!finalSettlementPrepared) {
@@ -3797,11 +3847,22 @@ public final class AsyncCraftChain {
         }
         finalSettlementPrepared = true;
 
+        Set<Item> sellableItems = autoSellLeftovers && CraftLeftoverHooks.hasListeners()
+                ? LeftoverSellScope.demandedIntermediateItems(graphNodes.values()) : null;
+
         int stackBudget = finalSettlementStacksPerTick();
         while (finalSettlementCursor < virtualInventory.size() && stackBudget-- > 0
                 && dispatchAllowed.getAsBoolean()) {
             ItemStack vi = virtualInventory.get(finalSettlementCursor++);
             if (!vi.isEmpty()) {
+                // 余料卖回：已结算的中间产物在交付前交给可选模组买断（如 ProjectE 换 EMC）。
+                if (sellableItems != null
+                        && LeftoverSellScope.isAutoSellable(sellableItems, targetOutput, vi)
+                        && CraftLeftoverHooks.notifySettledLeftover(online, vi)) {
+                    virtualInventory.set(finalSettlementCursor - 1, ItemStack.EMPTY);
+                    recordFinalDelivery(vi, false);
+                    continue;
+                }
                 boolean fluid = FluidTokenItem.isToken(vi);
                 boolean playerFirst = !fluid && (storageEndpoint == null
                         || outputDestination == OutputDestination.PLAYER_INVENTORY
@@ -3827,6 +3888,8 @@ public final class AsyncCraftChain {
                 deliverRemainder(online, remainder, playerFirst);
             }
         }
+        // 自动售出批内逐堆记账后，结算循环结束（本 tick 预算耗尽或全部交付）统一刷新一次。
+        if (sellableItems != null) CraftLeftoverHooks.notifySettlementCompleted(online);
 
         if (finalSettlementCursor < virtualInventory.size()) {
             maybeSendProgress(online, false);
@@ -3839,8 +3902,8 @@ public final class AsyncCraftChain {
                 online.getName().getString(), stepsCount());
         if (!immediateWorkbenchPrefix) {
             ItemStack completedOutput = displayTarget();
-            CraftChatNotifier.sendSuccess(online, craftCompletedMessage(
-                    completedOutput, totalExecutionsForNotification()));
+            CraftChatNotifier.sendSuccess(online, craftCompletedMessageWithSellback(
+                    craftCompletedMessage(completedOutput, totalExecutionsForNotification())));
         }
         sendTerminalProgress(online);
         closeMagicReservation();
@@ -4378,6 +4441,21 @@ public final class AsyncCraftChain {
                 delivered ? deliveredFinalOutputs : recoveryFinalOutputs,
                 stack
         );
+        // 最终产物同样可能带 EMC 价值，交付时一并登记到转化知识。
+        learnDeliveredProduct(stack);
+    }
+
+    /** 交付产物补一次知识学习；同一条链内按物品身份去重，玩家离线则留待下次。 */
+    private void learnDeliveredProduct(ItemStack stack) {
+        if (!CraftKnowledgeHooks.hasListeners()) return;
+        MaterialKey key = MaterialKey.of(stack);
+        if (!learnedKnowledge.add(key)) return;
+        ServerPlayer online = resolvePlayer();
+        if (online == null) {
+            learnedKnowledge.remove(key);
+            return;
+        }
+        CraftKnowledgeHooks.notifyCrafted(online, List.of(stack));
     }
 
     //  debug helpers

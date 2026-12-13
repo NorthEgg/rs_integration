@@ -1,6 +1,7 @@
 package com.huanghuang.rsintegration.crafting.service;
 
 import com.huanghuang.rsintegration.registry.ModType;
+import com.huanghuang.rsintegration.util.SupplyDebugLog;
 import com.huanghuang.rsintegration.config.CraftingPlanningConfig;
 import com.huanghuang.rsintegration.crafting.catalog.RecipeIndex;
 import com.huanghuang.rsintegration.crafting.graph.ExecutionEquivalence;
@@ -71,6 +72,12 @@ public final class FrozenMaterialPlanning {
                      Map<ResourceLocation, ResourceLocation> forced, Map<String, ItemStack> locks,
                      PlanningPreferences preferences, StockSnapshot sources, @Nullable ResourceLocation excludedTerminal,
                      @Nullable List<IngredientRef> frozenPorts) {
+        if (SupplyDebugLog.enabled() && !needs.isEmpty()) {
+            StringBuilder needDump = new StringBuilder();
+            needs.stream().limit(10).forEach(spec -> needDump.append(spec.ingredient()).append(' '));
+            SupplyDebugLog.log("FrozenMaterialPlanning 进入 需求{}项: {} 锁={} 来源报价={}",
+                    needs.size(), needDump, locks.size(), !sources.isEmpty());
+        }
         PlanningThreadContext.requireMainThread("冻结业务材料需求");
         long revision = CraftPlanningRevision.current();
         var config = CraftingPlanningConfig.load();

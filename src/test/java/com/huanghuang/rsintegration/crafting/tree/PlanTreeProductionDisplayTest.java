@@ -22,6 +22,8 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PlanTreeProductionDisplayTest extends BootstrapTest {
@@ -203,5 +205,25 @@ class PlanTreeProductionDisplayTest extends BootstrapTest {
         assertEquals(84, leaf.needed);
         assertEquals(77, leaf.available);
         assertEquals(2, leaf.missingCount);
+    }
+
+    @Test
+    void materialLookupFallsBackToTheSameItemWhenKeysDiffer() {
+        ResourceLocation recipe = new ResourceLocation("test", "target");
+        ItemStack ingot = new ItemStack(Items.IRON_INGOT);
+        PlanStep terminal = new PlanStep(recipe, new ItemStack(Items.DIAMOND), 1, List.of(ingot));
+        PlanResponse plan = new PlanResponse(true, "", terminal.output(), List.of(terminal),
+                Map.of(IngredientKey.of(ingot), new PlanResponse.Availability(4, 0, 4)),
+                List.of(), recipe.toString());
+        PlanTreeModel model = PlanTreeModel.from(plan);
+
+        ItemStack demandSide = ingot.copy();
+        demandSide.getOrCreateTag().putBoolean("demand_side", true);
+        IngredientKey demandKey = IngredientKey.of(demandSide);
+
+        assertNull(model.findByKey(demandKey), "不同身份的键不应精确命中");
+        PlanTreeNode matched = model.findBestMatch(demandKey);
+        assertNotNull(matched, "物料总览点击必须仍能找到同物品的树节点");
+        assertEquals(Items.IRON_INGOT, matched.key.item());
     }
 }

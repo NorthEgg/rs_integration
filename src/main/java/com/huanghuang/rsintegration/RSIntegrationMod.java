@@ -465,7 +465,34 @@ public final class RSIntegrationMod {
         ExternalItemProgressBridge.initialize();
         EnigmaticLegacyPlanning.register();
         HistoryStagesCompat.registerRecipeGate();
-
+        if (ModList.get().isLoaded(ModIds.PROJECTE)
+                && RSIntegrationConfig.ENABLE_PROJECTE.get()) {
+            // ProjectE 类只在模组存在时加载，缺少模组时不影响本模组启动。
+            try {
+                Class<?> type = Class.forName(
+                        "com.huanghuang.rsintegration.mods.projecte.ProjectEEmcMaterialSource");
+                type.getMethod("register").invoke(null);
+                Class<?> knowledge = Class.forName(
+                        "com.huanghuang.rsintegration.mods.projecte.ProjectEEmcKnowledge");
+                knowledge.getMethod("register").invoke(null);
+                Class<?> sellback = Class.forName(
+                        "com.huanghuang.rsintegration.mods.projecte.ProjectEEmcSellback");
+                sellback.getMethod("register").invoke(null);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+                LOGGER.warn("[RSI-ProjectE] EMC 材料源注册失败: {}",
+                        unavailable.toString());
+            }
+            DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> {
+                try {
+                    Class<?> decoration = Class.forName(
+                            "com.huanghuang.rsintegration.mods.projecte.ProjectEEmcPlanDecoration");
+                    decoration.getMethod("register").invoke(null);
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+                    LOGGER.warn("[RSI-ProjectE] EMC 计划展示注册失败: {}",
+                            unavailable.toString());
+                }
+            });
+        }
         for (ModuleEntry entry : MODULES) {
             if (!entry.configFlag().get()) continue;
             IModIntegration module = entry.supplier().get();

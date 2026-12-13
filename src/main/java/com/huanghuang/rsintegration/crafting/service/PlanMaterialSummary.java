@@ -4,11 +4,13 @@ import com.huanghuang.rsintegration.crafting.model.StackKey;
 import com.huanghuang.rsintegration.crafting.plan.PlanGraphView;
 import com.huanghuang.rsintegration.crafting.plan.PlanResponse;
 import com.huanghuang.rsintegration.crafting.plan.PlanStep;
+import com.huanghuang.rsintegration.util.SupplyDebugLog;
 import com.huanghuang.rsintegration.crafting.matcher.IngredientMatcher;
 import com.huanghuang.rsintegration.crafting.matcher.MaterialMatcher;
 import com.huanghuang.rsintegration.crafting.quantity.SaturatingLongMath;
 import com.huanghuang.rsintegration.crafting.model.IngredientKey;
 import com.huanghuang.rsintegration.crafting.consumption.DemandRole;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
@@ -65,16 +67,47 @@ public final class PlanMaterialSummary {
                 ? buildDisplayMaterials(netMaterials, itemSources, itemAvailable, stackAvailable, traceDemand)
                 : new LinkedHashMap<>(netMaterials);
         if (graph == null) {
-            resolverShortages.forEach((key, shortage) -> displayMaterials.compute(key, (ignored, row) ->
-                    row == null
-                            ? new PlanResponse.Availability(shortage,
-                                    countOf(stackAvailable, StackKey.of(key.stack(1), true)), shortage)
-                            : new PlanResponse.Availability(Math.max(row.needed(), shortage), row.available(),
-                                    Math.max(row.missingCount(), shortage))));
+            resolverShortages.forEach((key, shortage) -> {
+                // 规划器缺料键（MaterialRef 代表堆，无 NBT）与展示行键可能差一个
+                // NBT tag：严格变体行（traceDemand 的步骤输入堆）与规划器代表堆
+                // 各挂一份缺口，同一物品的缺料会拆成两行（实测石头缺 8 与缺 4 并列）。
+                // 精确命中优先；同物品恰好一个展示行时并入该行；多行同物品无法
+                // 安全归属则保持独立（宁可不合并也不能把别的变体算进来）。
+                IngredientKey target = displayMaterials.containsKey(key) ? key
+                        : uniqueKeyForItem(displayMaterials, key.item());
+                if (target == null) {
+                    displayMaterials.put(key, new PlanResponse.Availability(shortage,
+                            countOf(stackAvailable, StackKey.of(key.stack(1), true)), shortage));
+                    return;
+                }
+                displayMaterials.compute(target, (ignored, row) -> row == null
+                        ? new PlanResponse.Availability(shortage,
+                                countOf(stackAvailable, StackKey.of(target.stack(1), true)), shortage)
+                        : new PlanResponse.Availability(Math.max(row.needed(), shortage), row.available(),
+                                Math.max(row.missingCount(), shortage)));
+            });
+        }
+        if (graph == null && !resolverShortages.isEmpty()) {
+            // 规划器缺料已覆盖其需求槽位；neededCounts 的步骤重放在无库存时会把
+            // 族标签槽落到代表变体（实测石头族槽位落到 goety:highrock 4，而规划器
+            // 缺料按 minecraft:stone 记 8），同一槽位被显示成两行缺料。该行配料
+            // 接受缺料代表堆、本身是纯缺料行且数量不超出缺料时，视为同一槽位的
+            // 重复记账，移除（只折叠失败计划的缺料行，成功计划的账单不受影响）。
+            removeVariantRowsCoveredByShortages(displayMaterials, itemSources, resolverShortages);
         }
         boolean feasible = !hasMissing
                 && (graph == null || !graph.hasUnresolvedDemands())
                 && displayMaterials.values().stream().allMatch(material -> material.missingCount() == 0);
+        if (SupplyDebugLog.enabled()) {
+            // 缺料行拆分诊断：输出中间账单各键的 tag 身份与数值，定位同一物品被拆成
+            // 多行的具体装配点（gross/net/缺料键哪个带 tag、哪一步没归并）。
+            StringBuilder dump = new StringBuilder("账单装配 graph=").append(graph != null);
+            dump.append(" traceDemand=").append(keyed(traceDemand));
+            dump.append(" net=").append(keyedAvailabilities(netMaterials));
+            dump.append(" 缺料=").append(keyed(resolverShortages));
+            dump.append(" 展示=").append(keyedAvailabilities(displayMaterials));
+            SupplyDebugLog.log("{}", dump);
+        }
         return new Result(feasible, displayMaterials, leftovers);
     }
 
@@ -173,6 +206,70 @@ public final class PlanMaterialSummary {
             }
         }
         return materials;
+    }
+
+    /** 同物品在展示行中恰好只有一个键时返回它；多键同物品无法安全归属。 */
+    private static IngredientKey uniqueKeyForItem(Map<IngredientKey, PlanResponse.Availability> materials, Item item) {        IngredientKey unique = null;
+        for (IngredientKey key : materials.keySet()) {
+            if (key.item() != item) continue;
+            if (unique != null) return null;
+            unique = key;
+        }
+        return unique;
+    }
+
+    /**
+     * 折叠被规划器缺料覆盖的变体重放行：行配料接受缺料代表堆、纯缺料（无可用份额）、
+     * 数量不超出缺料余额时视为同一槽位的重复记账。任一条件不满足（含动态谓词不可用、
+     * 多槽位歧义）都保守保留，宁可不合并也不能隐藏真实需求。
+     */
+    private static void removeVariantRowsCoveredByShortages(
+            Map<IngredientKey, PlanResponse.Availability> displayMaterials,
+            Map<Item, Ingredient> itemSources,
+            Map<IngredientKey, Long> resolverShortages) {
+        for (Map.Entry<IngredientKey, Long> shortage : resolverShortages.entrySet()) {
+            ItemStack representative = shortage.getKey().stack(1);
+            long remaining = shortage.getValue();
+            var iterator = displayMaterials.entrySet().iterator();
+            while (iterator.hasNext()) {
+                var entry = iterator.next();
+                IngredientKey key = entry.getKey();
+                if (key.equals(shortage.getKey())) continue;
+                PlanResponse.Availability row = entry.getValue();
+                long needed = row.needed();
+                if (needed <= 0L || needed > remaining || row.available() > 0L
+                        || row.missingCount() < needed) continue;
+                Ingredient source = itemSources.get(key.item());
+                if (source == null) continue;
+                try {
+                    if (!source.test(representative)) continue;
+                } catch (RuntimeException | LinkageError unavailable) {
+                    continue;
+                }
+                iterator.remove();
+                remaining -= needed;
+            }
+        }
+    }
+
+    /** 诊断用：键打印为 物品id|tag|数量。 */
+    private static String keyed(Map<IngredientKey, Long> map) {
+        StringBuilder dump = new StringBuilder("{");
+        map.forEach((key, value) -> dump.append(keyLabel(key)).append('=').append(value).append(", "));
+        return dump.append('}').toString();
+    }
+
+    /** 诊断用：键打印为 物品id|tag|数值。 */
+    private static String keyedAvailabilities(Map<IngredientKey, PlanResponse.Availability> map) {
+        StringBuilder dump = new StringBuilder("{");
+        map.forEach((key, value) -> dump.append(keyLabel(key)).append('=').append(value).append(", "));
+        return dump.append('}').toString();
+    }
+
+    private static String keyLabel(IngredientKey key) {
+        ItemStack stack = key.stack(1);
+        String tag = stack.hasTag() ? stack.getTag().toString() : "-";
+        return BuiltInRegistries.ITEM.getKey(key.item()) + "|" + tag;
     }
 
     private static <K> long countOf(Map<K, ? extends Number> counts, K key) {

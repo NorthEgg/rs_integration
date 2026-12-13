@@ -291,7 +291,10 @@ public final class CraftPureExecutionPlanner {
                         if (!revalidateExecution(player, planning, graph, dim, lookup, reference)) return;
                         CraftExecutionService.launchGraph(player, endpoint, graph, recipeId, null, targetOutput,
                                 destination, machineMode, dimension, position, forced, locks, 0L,
-                                chain -> chain.useInitialSourceQuote(planning.extensionStock()));
+                                chain -> {
+                                    chain.useInitialSourceQuote(planning.extensionStock());
+                                    chain.setAutoSellLeftovers(preferences.autoSellLeftovers());
+                                });
                     } catch (IllegalArgumentException | ArithmeticException mismatch) {
                         RsiCore.LOGGER.warn("冻结根配方的发料图无法重放：{}", recipeId, mismatch);
                         CraftChatNotifier.sendError(player, "rsi.plan.failure.planning_cancelled");
@@ -677,7 +680,10 @@ public final class CraftPureExecutionPlanner {
                                     player, storageEndpoint, graph, recipeId, null, targetOutput,
                                     outputDestination, machineSelectionMode, dimension, position,
                                     forcedRecipes, materialLocks, 0L,
-                                    chain -> chain.useInitialSourceQuote(snapshot.extensionStock()));
+                                    chain -> {
+                                        chain.useInitialSourceQuote(snapshot.extensionStock());
+                                        chain.setAutoSellLeftovers(preferences.autoSellLeftovers());
+                                    });
                         }
                     } catch (IllegalArgumentException | ArithmeticException mismatch) {
                         RsiCore.LOGGER.warn(

@@ -171,6 +171,9 @@ repositories {
     flatDir { dirs arsNouveauTestDirectory }
     flatDir { dirs profoundCurseDirectory }
     flatDir { dirs aetherworksTestDirectory }
+    // 国内镜像优先：Aliyun 覆盖 Maven Central，BMCLAPI 覆盖 Forge Maven。
+    maven { url = 'https://maven.aliyun.com/repository/public' }
+    maven { url = 'https://bmclapi2.bangbang93.com/maven' }
     maven { url = 'https://maven.minecraftforge.net/' }
     maven { url = 'https://maven.blamejared.com' }
     maven { url = 'https://maven.terraformersmc.com/releases/' }
@@ -349,6 +352,8 @@ dependencies {
     testImplementation 'io.github.llamalad7:mixinextras-common:0.4.1'
     // 晃晃玩偶佩戴唯一性回归使用 Curios 公开接口。
     testImplementation fg.deobf("local:curios-forge:5.14.1+1.20.1")
+    // ProjectE API 仅作为编译/测试类型；测试不启动 ProjectE。
+    testImplementation fg.deobf("local.compile:ProjectE-1.20.1-PE1.0.1:local")
     localTestMod('testImplementation', 'local.compile:SlashBladeResharped-1.20.1-1.8.62:local',
             'SlashBladeResharped-1.20.1-1.8.62.jar')
     testImplementation fg.deobf('local.compile:tarotcards-1.20-1.7.0:local')
@@ -421,6 +426,9 @@ configurations.configureEach {
     resolutionStrategy.force 'cpw.mods:modlauncher:10.0.9'
 }
 
+// ProjectE API 类只在 ProjectE 存在时加载，但编译期需要它的类型；
+// 运行时由玩家安装的 ProjectE 模组提供，因此 libs 中的 JAR 只作为 compileOnly 依赖。
+
 def verifyLocalModJarsTask = tasks.register('verifyLocalModJars') {
     group = 'verification'
     description = '检查正式联动编译所需的本地模组 JAR。'
@@ -447,7 +455,8 @@ def verifyLocalModJarsTask = tasks.register('verifyLocalModJars') {
                 'tacz-1.20.1-1.1.4-hotfix-all.jar',
                 'tarotcards-1.20-1.7.0.jar',
                 'refinedstorage-1.12.4.jar',
-                'curios-forge-5.14.1+1.20.1.jar'
+                'curios-forge-5.14.1+1.20.1.jar',
+                'ProjectE-1.20.1-PE1.0.1.jar'
         ].each { name ->
             def candidates = localModJars("*${name}")
             if (candidates.size() != 1) {

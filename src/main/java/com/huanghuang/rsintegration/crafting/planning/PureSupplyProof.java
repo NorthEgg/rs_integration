@@ -315,7 +315,8 @@ public final class PureSupplyProof {
                         var witness = verifyPath(graph, path, budget);
                         if (witness != null) return witness;
                     }
-                    if (only != null && !preferences.isNoRecipe(wanted) && !catalystRecipes.contains(only.recipeId())
+                    if (only != null && !preferences.isNoRecipe(wanted) && !preferences.isDirectBuy(wanted)
+                            && !catalystRecipes.contains(only.recipeId())
                             && visited.add(only.recipeId())) pending.addLast(new Visit(only, path));
                 }
             }

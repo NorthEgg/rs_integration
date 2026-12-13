@@ -18,8 +18,7 @@ public final class RevalidationStock {
     public static StockSnapshot captureRevalidationStock(
             ServerPlayer player, @Nullable CraftStorageEndpoint endpoint, PlanningPreferences preferences,
             @Nullable ResourceLocation recipeId) {
-        var selected = MaterialSourceSelection.fromMask(
-                MaterialSourceSelection.current().mask() & preferences.materialSources().mask());
+        var selected = MaterialSourceSelection.effective(preferences.materialSources());
         if (!RegisteredMaterialSources.hasEnabled(selected)) return StockSnapshot.EMPTY;
         var plan = recipeId == null ? null : new RSICraftingMaterialSources.Plan(recipeId, 0L);
         return RegisteredMaterialSources.capture(player, endpoint, selected, Set.of(),

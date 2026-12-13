@@ -122,6 +122,7 @@ public final class DeterministicRecipePlanner {
                     CompilationCache trial = new CompilationCache(base.graph, base.forced, base.preferences, 0);
                     trial.stockView = base.stockView;
                     trial.rejectProducer = base.rejectProducer;
+                    trial.sourceBudget = base.sourceBudget;
                     trial.routes = this;
                     Prepared prepared;
                     try {
@@ -260,6 +261,9 @@ public final class DeterministicRecipePlanner {
         private boolean routeSpecificProductionFound;
         private boolean sharedDependencyFound;
         private RouteSearch routes;
+        /** 本次求解的扩展来源报价快照；null 表示无报价路径（此时一律不丢弃拆块）。 */
+        @Nullable
+        FrozenMaterialBudget sourceBudget;
         private Set<IngredientRef> activeRouteSpecificInputs = Set.of();
         private StockFamilies stockView;
         @Nullable private BiPredicate<RecipeNode, Runnable> rejectProducer;
@@ -335,6 +339,22 @@ public final class DeterministicRecipePlanner {
 
         boolean hasStockFamily(Map<MaterialRef, Long> stock, MaterialRef family, Runnable checkBudget) {
             return stockIndex(stock, checkBudget).hasStock(family);
+        }
+
+        /**
+         * 拆块判定用的方块实物库存：按物品族汇总（同 id 不同 NBT 变体都算有货）。
+         * 用当前实时库存视图；仅在 definition 构建时取快照，命中丢弃的定义本请求内不重算。
+         */
+        private long packedStockAcross(IngredientRef input, Runnable checkBudget) {
+            StockFamilies view = stockView;
+            if (view == null || input.alternatives().size() != 1) return 0L;
+            view.initialize(checkBudget);
+            MaterialRef packed = input.alternatives().get(0);
+            long total = view.stock.getOrDefault(packed, 0L);
+            for (MaterialRef variant : view.variants(packed)) {
+                if (!variant.equals(packed)) total += view.stock.getOrDefault(variant, 0L);
+            }
+            return total;
         }
 
         private StockFamilies stockIndex(Map<MaterialRef, Long> stock, Runnable checkBudget) {
@@ -706,7 +726,10 @@ public final class DeterministicRecipePlanner {
                 routeChoicesFound |= !cached.alternatives().isEmpty();
                 return cached;
             }
-            Definition shared = sharedDefinition(material);
+            // 直接兑换的定义依赖报价快照（有报价才跳过制作），而共享缓存键不含报价，
+            // 这类材料必须绕开跨请求共享缓存的读取与写入。
+            boolean quoteDependent = preferences.isDirectBuy(material);
+            Definition shared = quoteDependent ? null : sharedDefinition(material);
             if (shared != null) {
                 definitions.put(material, shared);
                 routeChoicesFound |= !shared.alternatives().isEmpty();
@@ -717,8 +740,14 @@ public final class DeterministicRecipePlanner {
             boolean same = true;
             boolean branchable = true;
             boolean sawAnyCandidate = false;
+            boolean droppedUnpacking = false;
             int candidateCount = 0;
-            if (!preferences.isNoRecipe(material)) {
+            // 直接兑换只在物品确有扩展来源报价时才跳过制作；无报价回退正常装配候选，
+            // 不能让一个换不了的物品既不能做也不能买，拖死整条链（实测转化桌）。
+            boolean skipCrafting = preferences.isNoRecipe(material)
+                    || quoteDependent && sourceBudget != null
+                            && sourceBudget.offersItem(material.itemId());
+            if (!skipCrafting) {
                 ResourceLocation forcedId = ForcedRecipeGraphProjector.forcedRecipeFor(material, forced);
                 ResourceLocation preferred = preferences.preferredRecipe(material);
                 int selectedTier = 0;
@@ -730,6 +759,16 @@ public final class DeterministicRecipePlanner {
                             || rejectProducer != null && rejectProducer.test(recipe, budget::tick)
                             || forcedId != null && !forcedId.equals(recipe.recipeId())) continue;
                     sawAnyCandidate = true;
+                    // 零收益拆合回路：确定性聚合路径与主搜索/预览树共用拆块丢弃判定，
+                    // 否则持久片段会组装出「压块→拆块」成对零收益步骤（钻石/永恒燃料/
+                    // 暗物质/压缩石链实测全部中招）。判定依赖报价快照与方块库存，
+                    // 命中丢弃的定义不得进入跨请求共享缓存。
+                    if (UnpackingCyclePolicy.dropZeroGainUnpacking(recipe, material,
+                            m -> ImmutableRecipeGraphProjector.candidates(graph, m, NbtMatchMode.ANY),
+                            ref -> packedStockAcross(ref, budget::tick), sourceBudget)) {
+                        droppedUnpacking = true;
+                        continue;
+                    }
                     boolean exactOutput = recipe.output().equals(material);
                     // 同族单输出（例如原版工具/护甲带 {Damage:0} 默认标签）可满足 ANY 需求，
                     // 避免长链在每个耐久物品处被拆碎成 60+ 搜索边界；EXACT 需求仍由评估阶段回退到边界。
@@ -780,7 +819,7 @@ public final class DeterministicRecipePlanner {
                             List.copyOf(alternatives), false, List.of(), false);
             if (retain(Math.addExact(1, Math.addExact(result.inputs().size(), result.alternatives().size())))) {
                 definitions.put(material, result);
-                retainSharedDefinition(material, result, candidateCount);
+                if (!droppedUnpacking && !quoteDependent) retainSharedDefinition(material, result, candidateCount);
             }
             return result;
         }

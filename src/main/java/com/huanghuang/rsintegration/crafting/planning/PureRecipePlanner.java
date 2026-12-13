@@ -4,6 +4,7 @@ import com.huanghuang.rsintegration.crafting.planning.model.PlanningThreadContex
 
 import java.math.BigInteger;
 
+import com.huanghuang.rsintegration.config.ConfigDefaults;
 import com.huanghuang.rsintegration.config.PurePlannerLimits;
 import com.huanghuang.rsintegration.config.RSIntegrationConfig;
 
@@ -18,6 +19,7 @@ import com.huanghuang.rsintegration.crafting.planning.model.ImmutableRecipeGraph
 import com.huanghuang.rsintegration.crafting.planning.model.ImmutableRecipeGraph.NbtMatchMode;
 import com.huanghuang.rsintegration.crafting.planning.model.ImmutableRecipeGraph.RecipeNode;
 import com.huanghuang.rsintegration.crafting.planning.PlanningLookupCache.MatchKey;
+import com.huanghuang.rsintegration.util.SupplyDebugLog;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import javax.annotation.Nullable;
@@ -41,12 +43,39 @@ import java.util.Set;
 import java.util.NavigableMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.ToLongFunction;
 
 /** 只依赖冻结配方及库存值的有界回溯。 */
 public final class PureRecipePlanner {
     private static final int MAX_REPORTED_MISSING = 64;
+    /** 预算升级倍率与封顶，与 ConfigDefaults 的配置上限保持一致。 */
+    private static final int ESCALATION_FACTOR = 8;
+    private static final long ESCALATED_TIMEOUT_NANOS = 60_000L * 1_000_000L;
     private static final int REACHABILITY_PRECHECK_MIN_CANDIDATES = 5;
+
+    /** 撞限后升级重试的搜索状态数：配置值 ×8，封顶到配置上限。 */
+    private static int escalatedStates(int configured) {
+        return (int) Math.min((long) configured * ESCALATION_FACTOR, ConfigDefaults.MAX_SEARCH_STATES);
+    }
+
+    /** 撞限后升级重试的失败缓存数：配置值 ×8，封顶到配置上限。 */
+    private static int escalatedMemo(int configured) {
+        return (int) Math.min((long) configured * ESCALATION_FACTOR, ConfigDefaults.MAX_MEMOIZED_FAILURES);
+    }
+
+    /**
+     * 拆块候选是否应在展开前丢弃；判定本体在 {@link UnpackingCyclePolicy}
+     * （独立成类供确定性聚合路径复用，避免主搜索与聚合器互相引用成环）。
+     */
+    static boolean dropZeroGainUnpacking(RecipeNode candidate, MaterialRef wanted,
+            Function<MaterialRef, List<RecipeNode>> packerLookup,
+            ToLongFunction<IngredientRef> packedStock,
+            @Nullable FrozenMaterialBudget budget) {
+        return UnpackingCyclePolicy.dropZeroGainUnpacking(candidate, wanted, packerLookup, packedStock, budget);
+    }
+
     private static final int MAX_MATCHING_ITEM_INDEX_UNITS = 8_192;
     private static final int PARTIAL_CAPACITY_PROBE_WORK = 64;
 
@@ -179,7 +208,7 @@ public final class PureRecipePlanner {
                           boolean buildPartialPreview, boolean wholeOrderStockRanking, boolean directStockFirst) {
         return resolveWithSourceStock(graph, available, roots, maxSteps, maxSearchStates, maxMemoizedFailures,
                 deadlineNanos, nanoTime, activeRootOutputs, forcedRecipes, preferences, buildPartialPreview,
-                wholeOrderStockRanking, directStockFirst, StockSnapshot.EMPTY);
+                wholeOrderStockRanking, directStockFirst, StockSnapshot.EMPTY, false);
     }
 
     public static Result resolveWithSourceStock(ImmutableRecipeGraph graph, Map<MaterialRef, ? extends Number> available,
@@ -189,41 +218,50 @@ public final class PureRecipePlanner {
         return resolveWithSourceStock(graph, available, roots, maxSteps, maxSearchStates, maxMemoizedFailures,
                 deadlineNanos, System::nanoTime, activeRootOutputs, forcedRecipes, preferences, buildPartialPreview,
                 Boolean.getBoolean("rsi.planning.wholeOrderStockRanking"),
-                !Boolean.getBoolean("rsi.planning.disableDirectStockFirst"), sources);
+                !Boolean.getBoolean("rsi.planning.disableDirectStockFirst"), sources, false);
     }
 
     private static Result resolveWithSourceStock(ImmutableRecipeGraph graph, Map<MaterialRef, ? extends Number> available,
             List<IngredientRef> roots, int maxSteps, int maxSearchStates, int maxMemoizedFailures, long deadlineNanos,
             LongSupplier nanoTime, Set<MaterialRef> activeRootOutputs, Map<ResourceLocation, ResourceLocation> forcedRecipes,
             PlanningPreferences preferences, boolean buildPartialPreview, boolean wholeOrderStockRanking,
-            boolean directStockFirst, StockSnapshot sources) {
+            boolean directStockFirst, StockSnapshot sources, boolean leafFallback) {
         return PlanningLookupCache.run(() -> resolveInScope(graph, available, roots,
                 maxSteps, maxSearchStates, maxMemoizedFailures, deadlineNanos, nanoTime,
                 activeRootOutputs, forcedRecipes, preferences, buildPartialPreview, wholeOrderStockRanking, directStockFirst,
-                sources));
+                sources, leafFallback));
     }
 
-    private static Result resolveInScope(ImmutableRecipeGraph graph,
-                                        Map<MaterialRef, ? extends Number> available,
-                                        List<IngredientRef> roots, int maxSteps, int maxSearchStates,
-                                        int maxMemoizedFailures, long deadlineNanos,
-                                        LongSupplier nanoTime, Set<MaterialRef> activeRootOutputs,
-                                        Map<ResourceLocation, ResourceLocation> forcedRecipes,
-                                        PlanningPreferences preferences, boolean buildPartialPreview,
-                                        boolean wholeOrderStockRanking, boolean directStockFirst, StockSnapshot sources) {
-        List<IngredientRef> normalizedRoots = PureDemandNormalizer.mergeEquivalent(roots);
-        Map<MaterialRef, Long> preciseAvailable = longAvailability(available);
-        try {
-            graph = DynamicRecipeStateClosure.bind(graph, preciseAvailable, normalizedRoots);
-        } catch (DynamicRecipeStateClosure.LimitReached limit) {
-            return new Result(Feasibility.UNKNOWN, List.of(), List.of(), preciseAvailable,
-                    limit.timedOut ? Status.TIME_LIMIT : Status.SEARCH_LIMIT, 0, 0, 0);
-        }
+    /** 测试入口：显式指定首次求解是否直接使用叶子直供模式。 */
+    static Result resolveWithSourceStockForTest(ImmutableRecipeGraph graph, Map<MaterialRef, ? extends Number> available,
+            List<IngredientRef> roots, int maxSteps, int maxSearchStates, int maxMemoizedFailures, long deadlineNanos,
+            Set<MaterialRef> activeRootOutputs, Map<ResourceLocation, ResourceLocation> forcedRecipes,
+            PlanningPreferences preferences, boolean buildPartialPreview, StockSnapshot sources, boolean leafFallback) {
+        return resolveWithSourceStock(graph, available, roots, maxSteps, maxSearchStates, maxMemoizedFailures,
+                deadlineNanos, System::nanoTime, activeRootOutputs, forcedRecipes, preferences, buildPartialPreview,
+                Boolean.getBoolean("rsi.planning.wholeOrderStockRanking"),
+                !Boolean.getBoolean("rsi.planning.disableDirectStockFirst"), sources, leafFallback);
+    }
+
+    /** 单次求解尝试的结果；aggregated 非空时表示聚合规划已直接给出可行方案。 */
+    private record Attempt(Search search, Status status,
+                           @Nullable IngredientRef provenMissing, @Nullable Result aggregated) {}
+
+    private static Attempt runSearchAttempt(ImmutableRecipeGraph graph,
+                                            Map<MaterialRef, Long> preciseAvailable,
+                                            List<IngredientRef> normalizedRoots, int maxSteps, int maxSearchStates,
+                                            int maxMemoizedFailures, long deadlineNanos,
+                                            LongSupplier nanoTime, Set<MaterialRef> activeRootOutputs,
+                                            Map<ResourceLocation, ResourceLocation> forcedRecipes,
+                                            PlanningPreferences preferences, boolean buildPartialPreview,
+                                            boolean wholeOrderStockRanking, boolean directStockFirst,
+                                            StockSnapshot sources, boolean leafFallback) {
         Search search = new Search(graph, preciseAvailable, maxSteps, maxSearchStates,
                 sources.isEmpty() ? maxMemoizedFailures : 0, deadlineNanos, nanoTime, activeRootOutputs,
                 forcedRecipes, preferences, PurePlannerLimits.load(), wholeOrderStockRanking, directStockFirst,
                 buildPartialPreview && normalizedRoots.size() > 1
-                        && normalizedRoots.stream().noneMatch(root -> root.slotBinding() != null));
+                        && normalizedRoots.stream().noneMatch(root -> root.slotBinding() != null),
+                leafFallback);
         List<Task> rootTasks = new ArrayList<>(normalizedRoots.size());
         for (int index = 0; index < normalizedRoots.size(); index++) {
             rootTasks.add(new DemandTask(normalizedRoots.get(index), -1, index));
@@ -242,6 +280,8 @@ public final class PureRecipePlanner {
                         normalizedRoots, activeRootOutputs, maxSteps, maxSearchStates, search::checkAggregationBudget);
             } else {
                 search.sourceBudget = new FrozenMaterialBudget(sources, search::checkBudget);
+                // 报价快照同步给确定性聚合规划器，供拆块丢弃判定使用。
+                search.compilationCache.sourceBudget = search.sourceBudget;
             }
             search.initialTasks = pending;
             DeterministicRecipePlanner.Plan aggregated = search.initialPreparation == null
@@ -249,10 +289,11 @@ public final class PureRecipePlanner {
             if (aggregated != null) {
                 List<PlannedStep> convertedSteps = convertSteps(aggregated.steps());
                 List<FlowEvent> convertedFlow = convertFlow(aggregated.flow());
-                return new Result(Feasibility.FEASIBLE, convertedSteps, List.of(),
-                        aggregated.remaining(), aggregateMagicCosts(graph, convertedSteps),
-                        Status.SUCCESS, aggregated.expandedStates(), 0, 0, FailureReason.NONE,
-                        new MaterialFlow(normalizedRoots, convertedFlow));
+                return new Attempt(search, Status.SUCCESS, null,
+                        new Result(Feasibility.FEASIBLE, convertedSteps, List.of(),
+                                aggregated.remaining(), aggregateMagicCosts(graph, convertedSteps),
+                                Status.SUCCESS, aggregated.expandedStates(), 0, 0, FailureReason.NONE,
+                                new MaterialFlow(normalizedRoots, convertedFlow)));
             }
             provenMissing = sources.isEmpty() && normalizedRoots.size() > 1
                     ? PureSupplyProof.findMissingRoot(graph, search.initialStock, normalizedRoots,
@@ -274,6 +315,65 @@ public final class PureRecipePlanner {
         } catch (TimeLimitException ignored) {
             status = Status.TIME_LIMIT;
         }
+        return new Attempt(search, status, provenMissing, null);
+    }
+
+    private static Result resolveInScope(ImmutableRecipeGraph graph,
+                                        Map<MaterialRef, ? extends Number> available,
+                                        List<IngredientRef> roots, int maxSteps, int maxSearchStates,
+                                        int maxMemoizedFailures, long deadlineNanos,
+                                        LongSupplier nanoTime, Set<MaterialRef> activeRootOutputs,
+                                        Map<ResourceLocation, ResourceLocation> forcedRecipes,
+                                        PlanningPreferences preferences, boolean buildPartialPreview,
+                                        boolean wholeOrderStockRanking, boolean directStockFirst, StockSnapshot sources,
+                                        boolean leafFallback) {
+        List<IngredientRef> normalizedRoots = PureDemandNormalizer.mergeEquivalent(roots);
+        Map<MaterialRef, Long> preciseAvailable = longAvailability(available);
+        if (SupplyDebugLog.enabled()) {
+            StringBuilder stockDump = new StringBuilder();
+            preciseAvailable.entrySet().stream().limit(60).forEach(entry -> stockDump
+                    .append(entry.getKey()).append('×').append(entry.getValue()).append(' '));
+            SupplyDebugLog.log("搜索开始 roots={} leafFallback={} 库存快照({}项): {}",
+                    normalizedRoots, leafFallback, preciseAvailable.size(), stockDump);
+            if (sources != null && !sources.isEmpty()) {
+                SupplyDebugLog.log("扩展来源报价: {}", sources);
+            }
+        }
+        try {
+            graph = DynamicRecipeStateClosure.bind(graph, preciseAvailable, normalizedRoots);
+        } catch (DynamicRecipeStateClosure.LimitReached limit) {
+            return new Result(Feasibility.UNKNOWN, List.of(), List.of(), preciseAvailable,
+                    limit.timedOut ? Status.TIME_LIMIT : Status.SEARCH_LIMIT, 0, 0, 0);
+        }
+        Attempt attempt = runSearchAttempt(graph, preciseAvailable, normalizedRoots, maxSteps, maxSearchStates,
+                maxMemoizedFailures, deadlineNanos, nanoTime, activeRootOutputs, forcedRecipes, preferences,
+                buildPartialPreview, wholeOrderStockRanking, directStockFirst, sources, leafFallback);
+        // 复杂度上限（步数或搜索预算耗尽）且扩展来源报价可用时：
+        // 预算升级开启 → 先放大整套预算完整重试一次（保留递归制作与完整分支），
+        // 仍撞限才用「叶子直供」降级重试：跳过递归制作，全部需求按 库存 → 扩展报价 → 缺料上报，
+        // 避免深递归再次触发上限。显式配方约束（含「仅使用库存」）在降级模式下仍然生效：
+        // 命中约束的需求不上报价格，保持缺料以便玩家通过「忘记偏好」解除。
+        if ((attempt.status() == Status.STEP_LIMIT || attempt.status() == Status.SEARCH_LIMIT)
+                && !sources.isEmpty() && preferences != null && preferences.budgetEscalation()) {
+            attempt = runSearchAttempt(graph, preciseAvailable, normalizedRoots, maxSteps,
+                    escalatedStates(maxSearchStates), escalatedMemo(maxMemoizedFailures),
+                    nanoTime.getAsLong() + ESCALATED_TIMEOUT_NANOS, nanoTime, activeRootOutputs, forcedRecipes,
+                    preferences, buildPartialPreview, wholeOrderStockRanking, directStockFirst, sources, false);
+            if (attempt.status() == Status.STEP_LIMIT || attempt.status() == Status.SEARCH_LIMIT) {
+                attempt = runSearchAttempt(graph, preciseAvailable, normalizedRoots, maxSteps, maxSearchStates,
+                        maxMemoizedFailures, deadlineNanos, nanoTime, activeRootOutputs, forcedRecipes, preferences,
+                        buildPartialPreview, wholeOrderStockRanking, directStockFirst, sources, true);
+            }
+        } else if ((attempt.status() == Status.STEP_LIMIT || attempt.status() == Status.SEARCH_LIMIT)
+                && !sources.isEmpty()) {
+            attempt = runSearchAttempt(graph, preciseAvailable, normalizedRoots, maxSteps, maxSearchStates,
+                    maxMemoizedFailures, deadlineNanos, nanoTime, activeRootOutputs, forcedRecipes, preferences,
+                    buildPartialPreview, wholeOrderStockRanking, directStockFirst, sources, true);
+        }
+        Search search = attempt.search();
+        Status status = attempt.status();
+        IngredientRef provenMissing = attempt.provenMissing();
+        if (attempt.aggregated() != null) return attempt.aggregated();
         IngredientRef unresolved = search.deepestFailure != null
                 ? search.deepestFailure : (roots.isEmpty() ? null : roots.get(0));
         List<IngredientRef> missing = unresolved == null
@@ -286,7 +386,9 @@ public final class PureRecipePlanner {
             case STEP_LIMIT, SEARCH_LIMIT, TIME_LIMIT -> List.of();
         };
         PreviewTrace previewTrace = null;
-        if (buildPartialPreview && sources.isEmpty()
+        // 带扩展来源报价的失败同样构建预览树：界面合成树依赖它展示配料子分支，
+        // 缺树时用户只能看到孤零零的根节点，无从定位是哪一环缺料。
+        if (buildPartialPreview
                 && (status == Status.UNRESOLVABLE || status == Status.TIME_LIMIT && search.preferredCuts == 0)
                 && !roots.isEmpty() && roots.stream().noneMatch(root -> root.slotBinding() != null)) {
             var diagnosticBudget = new DiagnosticBudget(search.limits.diagnosticMaxOperations());
@@ -295,7 +397,7 @@ public final class PureRecipePlanner {
                     status == Status.UNRESOLVABLE
                             ? () -> { search.checkBudget(); diagnosticBudget.run(); }
                             : diagnosticBudget,
-                    forcedRecipes, preferences, search.limits);
+                    forcedRecipes, preferences, search.limits, sources);
             try {
                 PartialTrace partial = partialBuilder.build(normalizedRoots);
                 if (!partial.missing().isEmpty()
@@ -325,6 +427,14 @@ public final class PureRecipePlanner {
         CycleTrace cycleTrace = failureReason == FailureReason.CYCLE ? search.deepestCycleTrace : null;
         MaterialFlow draft = status == Status.SEARCH_LIMIT && search.captureDraft
                 ? search.draftFlow(normalizedRoots) : null;
+        if (SupplyDebugLog.enabled() && !resultSteps.isEmpty()) {
+            StringBuilder stepDump = new StringBuilder();
+            for (PlannedStep step : resultSteps) {
+                stepDump.append(step.recipeId()).append(" x").append(step.batches()).append("; ");
+            }
+            SupplyDebugLog.log("规划结果 status={} 步数={} 报价={} 预览替换={} steps={}",
+                    status, resultSteps.size(), search.sourceBudget != null, previewTrace != null, stepDump);
+        }
         return new Result(Feasibility.from(status), resultSteps, missing, resultStock,
                 aggregateMagicCosts(graph, resultSteps), status,
                 search.expandedStates, search.backtracks, search.memoHits,
@@ -803,7 +913,8 @@ public final class PureRecipePlanner {
         }
     }
 
-    private enum DemandPhase { MATCHING_STOCK, SINGLE_STOCK, COMBINED_STOCK, QUOTED_STOCK, PRODUCTION }
+    // 相位按帧内推进顺序排列：常规库存优先，然后递归制作，扩展来源（EMC）只做补缺兜底。
+    private enum DemandPhase { MATCHING_STOCK, SINGLE_STOCK, COMBINED_STOCK, PRODUCTION, QUOTED_STOCK }
 
     private static final class Search {
         private static final int PREFERRED_BRANCH_BUDGET_DIVISOR = 8;
@@ -819,6 +930,11 @@ public final class PureRecipePlanner {
         private StateMap<MaterialRef, Boolean> resolvingState = StateMap.empty();
         private final DeterministicRecipePlanner.CompilationCache compilationCache;
         @Nullable private FrozenMaterialBudget sourceBudget;
+        // 同一配料族的报价变体只选一次：配方里同类槽位（如四格石头）必须由同一种材料供料，
+        // 否则物料总览与合成树会把一份需求显示成多种材料。只作为搜索偏好，不做硬约束。
+        private final Map<List<MaterialRef>, MaterialRef> quotedVariantChoices = new HashMap<>();
+        // quotedOrder 的排序结果缓存；见 quotedOrder 注释（quoteCount 跨任务重入必须稳定）。
+        private final Map<List<MaterialRef>, List<MaterialRef>> quotedOrderCache = new HashMap<>();
         private DeterministicRecipePlanner.Prepared initialPreparation;
         private PersistentTaskQueue<Task> initialTasks;
         private int aggregationWork;
@@ -833,6 +949,8 @@ public final class PureRecipePlanner {
         private final PurePlannerLimits limits;
         private final boolean wholeOrderStockRanking;
         private final boolean directStockFirst;
+        /** 降级模式：跳过全部递归制作，所有需求按叶子处理（库存 → 扩展报价 → 缺料上报）。 */
+        private final boolean leafFallback;
         private final MaterialVariantPreferences.Snapshot variantPreferences;
         private final Map<ResourceLocation, List<MaterialRef>> stockByItem = new HashMap<>();
         private final Map<MaterialRef, Integer> stockVariantOrder = new HashMap<>();
@@ -920,12 +1038,13 @@ public final class PureRecipePlanner {
                        Set<MaterialRef> activeRootOutputs,
                        Map<ResourceLocation, ResourceLocation> forcedRecipes,
                        PlanningPreferences preferences, PurePlannerLimits limits, boolean wholeOrderStockRanking,
-                       boolean directStockFirst, boolean captureDraft) {
+                       boolean directStockFirst, boolean captureDraft, boolean leafFallback) {
             this.graph = graph;
             this.limits = limits;
             this.wholeOrderStockRanking = wholeOrderStockRanking;
             this.directStockFirst = directStockFirst;
             this.captureDraft = captureDraft;
+            this.leafFallback = leafFallback;
             // 大规模库存使用零拷贝覆盖层，仅按需建立或查询目标相关物品的变体索引。
             boolean useLazyOverlay = (available instanceof StockViews.FrozenStockMap frozen
                     ? frozen.estimatedSize() : available.size()) > 512;
@@ -1220,6 +1339,15 @@ public final class PureRecipePlanner {
                 boolean catalyst = ingredient.role() == DemandRole.CATALYST || demand.supplyOnly();
                 if (phase == DemandPhase.MATCHING_STOCK) {
                     phase = DemandPhase.SINGLE_STOCK;
+                    if (SupplyDebugLog.enabled()) {
+                        StringBuilder altStock = new StringBuilder();
+                        for (MaterialRef alt : ingredient.alternatives()) {
+                            altStock.append(alt).append('=').append(stock.getOrDefault(alt, 0L)).append(' ');
+                        }
+                        SupplyDebugLog.logSampled("候选库存[" + demand.consumer() + "] " + ingredient.alternatives(),
+                                "需求[{}] 需要{}×{} 候选库存: {}", demand.consumer(),
+                                ingredient.count(), ingredient.alternatives(), altStock);
+                    }
                     if (demand.supplyOnly()) {
                         stockAlternatives = List.of();
                         if (stockAcross(ingredient) >= ingredient.count()) return use(demand, Map.of(), () -> {});
@@ -1259,7 +1387,7 @@ public final class PureRecipePlanner {
                     phase = DemandPhase.COMBINED_STOCK;
                 }
                 if (phase == DemandPhase.COMBINED_STOCK) {
-                    phase = DemandPhase.QUOTED_STOCK;
+                    phase = DemandPhase.PRODUCTION;
                     Map<MaterialRef, Long> previous = catalyst || ingredient.mixedModes()
                             || ingredient.transition() != null ? null : consumeAcrossAlternatives(ingredient, rest);
                     if (previous != null) {
@@ -1270,14 +1398,38 @@ public final class PureRecipePlanner {
                         previous.forEach(Search.this::setStock);
                     }
                 }
-                if (phase == DemandPhase.QUOTED_STOCK) {
-                    if (sourceBudget != null && !catalyst) {
-                        PersistentTaskQueue<Task> quoted = useQuotedStock(demand);
-                        if (quoted != null) return quoted;
-                    }
-                    phase = DemandPhase.PRODUCTION;
+                // 制作优先：扩展来源（EMC）只做补缺兜底。若在制作前先买断需求，
+                // 中间材料会全部变成购买叶子，合成树里永远不会出现前置合成子分支。
+                // 降级模式（复杂度上限后的叶子直供重试）同样跳过制作分支。
+                if (SupplyDebugLog.enabled() && phase == DemandPhase.PRODUCTION) {
+                    SupplyDebugLog.logSampled("制作相位[" + demand.consumer() + "] " + ingredient.alternatives(),
+                            "制作相位[{}] {} recursive={} producers={} leafFallback={} 显式约束={}",
+                            demand.consumer(), ingredient.alternatives(), ingredient.recursive(),
+                            producers == null ? -1 : producers.size(), leafFallback,
+                            hasExplicitRecipeChoice(ingredient));
                 }
-                if (!ingredient.recursive()) return deferForCoProduct(demand);
+                if (phase == DemandPhase.PRODUCTION && (leafFallback || !ingredient.recursive())) {
+                    // 无递归制作路线的叶子需求（原料、禁用递归的输入）由扩展来源直接补缺；
+                    // 显式配方约束（含“仅使用库存”）时保持缺料上报。
+                    if (sourceBudget == null || catalyst && !prefersDirectBuy(ingredient)
+                            || hasExplicitRecipeChoice(ingredient)) {
+                        if (SupplyDebugLog.enabled()) {
+                            SupplyDebugLog.logSampled("叶子上报[" + demand.consumer() + "] " + ingredient.alternatives(),
+                                    "叶子需求[{}] {} 走缺料上报（原因: {}）", demand.consumer(),
+                                    ingredient.alternatives(), sourceBudget == null ? "无扩展报价"
+                                            : catalyst ? "催化/仅供给" : "显式配方约束（仅使用库存等）");
+                        }
+                        return failLeafDemand(demand);
+                    }
+                    PersistentTaskQueue<Task> quoted = useQuotedStock(demand);
+                    if (quoted != null) return quoted;
+                    if (SupplyDebugLog.enabled()) {
+                        SupplyDebugLog.logSampled("叶子EMC不足[" + demand.consumer() + "] " + ingredient.alternatives(),
+                                "叶子需求[{}] {} EMC 报价不足或不可用，缺料上报", demand.consumer(),
+                                ingredient.alternatives());
+                    }
+                    return failLeafDemand(demand);
+                }
                 if (wantedAlternatives == null) {
                     if (ingredient.mixedModes()) {
                         wantedBranches = new ArrayList<>(ingredient.alternatives().size());
@@ -1393,6 +1545,13 @@ public final class PureRecipePlanner {
                         noRecipeBlocked = true;
                         continue;
                     }
+                    if (preferences.isDirectBuy(wanted) && directBuyQuoted(wanted)) {
+                        // 直接兑换：制作分支被跳过，递归耗尽后由扩展来源（EMC）报价兜底；
+                        // 不设置 noRecipeBlocked，缺料上报仍按普通缺料处理。
+                        // 物品没有扩展来源报价时回退正常制作——不能让一个换不了的
+                        // 物品既不能做也不能买，拖死整条链（实测转化桌）。
+                        continue;
+                    }
                     if (resolving.contains(wanted)) {
                         cycleBlocked = true;
                         if (cycleTarget == null) cycleTarget = wanted;
@@ -1415,8 +1574,25 @@ public final class PureRecipePlanner {
                     candidateCursor = 0;
                     batchHints = null;
                 }
+                // 递归制作路线耗尽后，扩展来源仍可兜底补缺；quoted 任务失败续跑时也回到这里。
+                if (phase == DemandPhase.PRODUCTION) phase = DemandPhase.QUOTED_STOCK;
+                if (sourceBudget != null && (!catalyst || prefersDirectBuy(ingredient))
+                        && !hasExplicitRecipeChoice(ingredient)) {
+                    PersistentTaskQueue<Task> quoted = useQuotedStock(demand);
+                    if (quoted != null) return quoted;
+                }
+                return failLeafDemand(demand);
+            }
+
+            /** 叶子需求无库存、无报价可供时的统一出口：先尝试共产物延后，再按缺料记录。 */
+            private PersistentTaskQueue<Task> failLeafDemand(DemandTask demand) {
                 PersistentTaskQueue<Task> deferred = deferForCoProduct(demand);
                 if (deferred != null) return deferred;
+                if (SupplyDebugLog.enabled()) {
+                    SupplyDebugLog.logSampled("需求失败[" + demand.consumer() + "] "
+                                    + demand.ingredient().alternatives(),
+                            "需求失败[{}] {}", demand.consumer(), demand.ingredient().alternatives());
+                }
                 // 已从库存满足的需求只因后续任务失败而回溯，缺料应记录在实际失败的需求上。
                 if (!assignedFromStock) {
                     // 外层配方因依赖成环而回溯时，不把已经定位的循环改报为缺料。
@@ -1476,9 +1652,23 @@ public final class PureRecipePlanner {
                     quotedAlternatives = sourceBudget.matching(ingredient, matchingItemIds(ingredient),
                             Search.this::checkBudget);
                 }
-                if (quotedAlternatives.isEmpty()) return null;
+                if (quotedAlternatives.isEmpty()) {
+                    if (SupplyDebugLog.enabled()) {
+                        SupplyDebugLog.logSampled("EMC无候选[" + demand.consumer() + "] " + ingredient.alternatives(),
+                                "EMC 报价匹配[{}] {} 无任何候选（报价表中不存在该物品）",
+                                demand.consumer(), ingredient.alternatives());
+                    }
+                    return null;
+                }
+                // 同一配料族已选过变体时优先复用，使配方里同类槽位（四格石头）保持一致。
+                List<MaterialRef> ordered = quotedOrder(quotedAlternatives);
                 List<MaterialRef> physical = matchingStock(ingredient).toList();
-                int quoteCount = quotedAlternatives.size();
+                if (SupplyDebugLog.enabled()) {
+                    SupplyDebugLog.logSampled("EMC匹配[" + demand.consumer() + "] " + ingredient.alternatives(),
+                            "EMC 报价匹配[{}] {} 候选={} 实物库存候选={}", demand.consumer(),
+                            ingredient.alternatives(), ordered, physical);
+                }
+                int quoteCount = ordered.size();
                 while (quoteCursor / quoteCount < 2) {
                     chargeSearchState();
                     boolean useReservedStock = quoteCursor / quoteCount != 0;
@@ -1496,24 +1686,54 @@ public final class PureRecipePlanner {
                         if (take > 0L) quantities.put(candidate, take);
                         if ((remaining -= take) == 0L) break;
                     }
-                    for (int i = 0; i < quotedAlternatives.size() && remaining > 0L; i++) {
+                    // 优先用单一候选填满该槽位：跨候选凑数会把一份材料需求显示成多种变体，
+                    // 物料总览与合成树就无法按同一个物品对齐。
+                    long quotedRemaining = remaining;
+                    MaterialRef singleVariant = null;
+                    for (int i = 0; i < ordered.size() && quotedRemaining > 0L; i++) {
                         checkBudget();
-                        MaterialRef candidate = quotedAlternatives.get((first + i) % quotedAlternatives.size());
-                        for (Share share : sourceBudget.take(candidate, remaining)) {
-                            shares.add(share);
-                            remaining -= share.count();
+                        MaterialRef candidate = ordered.get((first + i) % ordered.size());
+                        int candidateMark = sourceBudget.mark();
+                        List<Share> taken = sourceBudget.take(candidate, quotedRemaining);
+                        if (taken.stream().mapToLong(Share::count).sum() == quotedRemaining) {
+                            shares.addAll(taken);
+                            quotedRemaining = 0L;
+                            singleVariant = candidate;
+                        } else {
+                            sourceBudget.rollback(candidateMark);
                         }
                     }
+                    // 单一候选额度不足时才允许跨候选拆分，尽量保住剩余的需求。
+                    for (int i = 0; i < ordered.size() && quotedRemaining > 0L; i++) {
+                        checkBudget();
+                        MaterialRef candidate = ordered.get((first + i) % ordered.size());
+                        for (Share share : sourceBudget.take(candidate, quotedRemaining)) {
+                            shares.add(share);
+                            quotedRemaining -= share.count();
+                        }
+                    }
+                    remaining = quotedRemaining;
                     if (remaining != 0L || shares.isEmpty()) {
+                        if (SupplyDebugLog.enabled()) {
+                            SupplyDebugLog.logSampled("EMC组合失败[" + demand.consumer() + "] " + ingredient.alternatives(),
+                                    "EMC 报价组合[{}] {} 失败回滚：仍缺{}，已得份额={}",
+                                    demand.consumer(), ingredient.alternatives(), remaining, shares);
+                        }
                         sourceBudget.rollback(mark);
                         continue;
                     }
+                    if (singleVariant != null) quotedVariantChoices.put(quotedAlternatives, singleVariant);
                     Map<MaterialRef, Long> previous = new LinkedHashMap<>();
                     quantities.forEach((key, amount) -> {
                         long before = stock.get(key);
                         previous.put(key, before);
                         setStock(key, before - amount);
                     });
+                    if (SupplyDebugLog.enabled()) {
+                        SupplyDebugLog.logSampled("EMC成功[" + demand.consumer() + "] " + ingredient.alternatives(),
+                                "EMC 供料成功[{}] {} 实物扣减={} EMC份额={}（单价见来源报价）",
+                                demand.consumer(), ingredient.alternatives(), quantities, shares);
+                    }
                     return use(demand, quantities, shares, () -> {
                         sourceBudget.rollback(mark);
                         previous.forEach(Search.this::setStock);
@@ -1522,12 +1742,51 @@ public final class PureRecipePlanner {
                 return null;
             }
 
+            /**
+             * 同一配料族的报价候选按单价从低到高排序：额度紧张时若按标签顺序先买贵的，
+             * 四个同类槽位会因余额逐步不足而各拿一种材料；先买最便宜的则整族都落在同一变体上。
+             * 单价相同（或未知）时沿用已选变体和标签原顺序。
+             *
+             * <p>排序结果按配料族缓存：任务重入时 quotedVariantChoices 可能新增记忆，
+             * 若每次重排，quoteCount 会随之漂移，quoteCursor 的 {@code quoteCursor / quoteCount}
+             * 轮次判断把已试过的候选再试一遍。缓存后同一族只排序一次，游标语义稳定。</p>
+             */
+            private List<MaterialRef> quotedOrder(List<MaterialRef> alternatives) {
+                if (alternatives.size() < 2) return alternatives;
+                List<MaterialRef> cached = quotedOrderCache.get(alternatives);
+                if (cached != null) return cached;
+                MaterialRef preferred = quotedVariantChoices.get(alternatives);
+                List<MaterialRef> ordered = new ArrayList<>(alternatives);
+                ordered.sort(Comparator
+                        .comparingLong((MaterialRef material) -> {
+                            long cost = sourceBudget == null ? -1L : sourceBudget.unitCost(material);
+                            return cost < 0L ? Long.MAX_VALUE : cost;
+                        })
+                        .thenComparingInt(material -> material.equals(preferred) ? 0 : 1));
+                quotedOrderCache.put(alternatives, ordered);
+                return ordered;
+            }
+
             private void loadProducers(IngredientRef ingredient, @Nullable RecipeNode alreadyTried) {
                 var raw = inventoryFirstCandidates(wanted, sourceBudget == null && ingredient.alternatives().size() == 1,
                         wantedMode, needed, rest);
                 if (ingredient.transition() instanceof FrozenInputTransition ft) {
                     raw = new ArrayList<>(raw);
                     raw.removeIf(recipe -> !ft.accepts(recipe.output()));
+                }
+                if (!raw.isEmpty() && sourceBudget != null) {
+                    // 只有在“本次规划带了扩展来源报价、且方块对应物品完全没有报价”时，
+                    // 拆合回路才可证明无法带来新供给；无报价路径一律保留，
+                    // 避免把 EMC 可买到的物品误判成缺料、或让合成树子分支消失。
+                    raw = new ArrayList<>(raw);
+                    raw.removeIf(recipe -> {
+                        boolean drop = isUnsuppliedUnpacking(recipe, wanted);
+                        if (drop && SupplyDebugLog.enabled()) {
+                            SupplyDebugLog.logSampled("拆块丢弃[" + wanted.itemId() + "] " + recipe.recipeId(),
+                                    "拆块候选丢弃 wanted={} recipe={}（零收益拆合回路）", wanted, recipe.recipeId());
+                        }
+                        return drop;
+                    });
                 }
                 producers = preferNonCyclicCandidates(raw);
                 if (producers.size() < raw.size()) {
@@ -1637,13 +1896,13 @@ public final class PureRecipePlanner {
                     for (int i = 0; i < input.alternatives().size(); i++) {
                         MaterialRef alternative = input.alternatives().get(i);
                         checkBudget();
-                        if (!preferences.isNoRecipe(alternative)
+                        if (!preferences.isNoRecipe(alternative) && !(preferences.isDirectBuy(alternative) && directBuyQuoted(alternative))
                                 && !candidates(alternative, input.modeAt(i)).isEmpty()) return Long.MAX_VALUE;
                     }
                     return available;
                 }
                 MaterialRef material = input.alternatives().get(0);
-                if (preferences.isNoRecipe(material)) return available;
+                if (preferences.isNoRecipe(material) || preferences.isDirectBuy(material) && directBuyQuoted(material)) return available;
                 List<RecipeNode> sources = candidates(material, input.nbtMatchMode());
                 if (sources.isEmpty()) return available;
                 if (sources.size() != 1 || !visiting.add(material)) return Long.MAX_VALUE;
@@ -1932,7 +2191,8 @@ public final class PureRecipePlanner {
                     if (!tryChargeCoProductIndexWork()) return null;
                     if (++work > 1024) { complete = false; break outer; }
                     if (!visited.add(new CandidateLookup(material, mode))
-                            || preferences.isNoRecipe(material)) continue;
+                            || preferences.isNoRecipe(material)
+                            || preferences.isDirectBuy(material) && directBuyQuoted(material)) continue;
                     for (RecipeNode recipe : preferForcedCandidate(material, candidates(material, mode))) {
                         if (!tryChargeCoProductIndexWork()) return null;
                         if (++work > 1024) { complete = false; break outer; }
@@ -2050,7 +2310,8 @@ public final class PureRecipePlanner {
                     MaterialRef material = input.alternatives().get(i);
                     NbtMatchMode mode = input.modeAt(i);
                     if (!visited.add(new CandidateLookup(material, mode))
-                            || preferences.isNoRecipe(material)) continue;
+                            || preferences.isNoRecipe(material)
+                            || preferences.isDirectBuy(material) && directBuyQuoted(material)) continue;
                     chargeSearchState();
                     for (RecipeNode recipe : preferForcedCandidate(material, candidates(material, mode))) {
                         checkBudget();
@@ -2385,6 +2646,46 @@ public final class PureRecipePlanner {
             ordered.sort(Comparator.comparingInt(this::stockAlternativeRank)
                     .thenComparingInt(material -> variantPreferences.rank(material.itemId())));
             return ordered;
+        }
+
+        /**
+         * 材料是否被玩家显式指定了制作约束（含“仅使用库存”）。
+         *
+         * <p>显式选择是硬约束：若扩展来源（EMC）抢先供料，合成树里就不会出现该物品的
+         * 制作分支，界面上也无法选择它的来源。因此这类材料必须先走递归制作。</p>
+         *
+         * <p>仅保存过偏好配方不算硬约束：它只影响候选排序（见 preferSavedCandidate），
+         * 制作失败后应由扩展来源兜底补缺，而不是永久判缺料。</p>
+         */
+        private boolean hasExplicitRecipeChoice(IngredientRef ingredient) {
+            for (MaterialRef alternative : ingredient.alternatives()) {
+                if (preferences.isNoRecipe(alternative)) {
+                    return true;
+                }
+                if (!forcedRecipes.isEmpty()
+                        && ForcedRecipeGraphProjector.forcedRecipeFor(alternative, forcedRecipes) != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * 「直接兑换」是玩家的显式购买指令：即使是催化需求（配方中不消耗、只要求持有）
+         * 也允许按扩展来源报价购买。催化缺省不报价（催化/仅供给优先借库存），但玩家
+         * 明确要求直接兑换时若仍拒绝，材料会既不能制作（被约束跳过）也不能购买，
+         * 表现为贤者之石这类催化材料永远缺料。
+         */
+        private boolean prefersDirectBuy(IngredientRef ingredient) {
+            for (MaterialRef alternative : ingredient.alternatives()) {
+                if (preferences.isDirectBuy(alternative)) return true;
+            }
+            return false;
+        }
+
+        /** 直接兑换跳过制作的前提：本次规划带了扩展来源报价且该物品确有报价（按物品 id 查）。 */
+        private boolean directBuyQuoted(MaterialRef material) {
+            return sourceBudget != null && sourceBudget.offersItem(material.itemId());
         }
 
         /**
@@ -2737,6 +3038,19 @@ public final class PureRecipePlanner {
             }
             forward.addAll(reverse);
             return forward;
+        }
+
+        /**
+         * 互为拆合的配方对（9 个钻石 ↔ 1 个钻石块）在拆块方向没有独立供给时必然绕回自身：
+         * 拆块要消耗方块，方块又只能由同一批材料合成。这里在展开前就放弃该候选，
+         * 不再依赖访问集在递归深处截断。方块有实物库存或更便宜的扩展来源报价时仍保留
+         * 拆块路线；方块报价与「产出数量 × 内容物单价」等价或更贵时，「买内容物→压块→
+         * 拆块」是零收益绕圈（制作优先策略下每次都会组装出这种计划），同样丢弃；
+         * 拆块产出多于合成消耗（净放大）时保留，避免破坏合法的种子放大。
+         */
+        private boolean isUnsuppliedUnpacking(RecipeNode candidate, MaterialRef wanted) {
+            return dropZeroGainUnpacking(candidate, wanted,
+                    packed -> candidates(packed, NbtMatchMode.ANY), this::stockAcross, sourceBudget);
         }
 
         /**
@@ -3416,13 +3730,17 @@ public final class PureRecipePlanner {
         private final PlanningPreferences preferences;
         private final PurePlannerLimits limits;
         private final Map<MissingKey, IngredientRef> missing = new LinkedHashMap<>();
+        /** 与主搜索同源的扩展来源报价，用于预览树应用同一套拆块丢弃判定。 */
+        @Nullable
+        private final FrozenMaterialBudget sourceBudget;
 
         private PartialPlanBuilder(ImmutableRecipeGraph graph,
                                    Map<MaterialRef, Long> available,
                                    int maxSteps, Set<MaterialRef> activeRootOutputs,
                                    Runnable budgetCheck,
                                    Map<ResourceLocation, ResourceLocation> forcedRecipes,
-                                   PlanningPreferences preferences, PurePlannerLimits limits) {
+                                   PlanningPreferences preferences, PurePlannerLimits limits,
+                                   @Nullable StockSnapshot sources) {
             this.graph = graph;
             this.baseStock = available;
             this.limits = limits;
@@ -3432,6 +3750,16 @@ public final class PureRecipePlanner {
             this.forcedRecipes = Map.copyOf(forcedRecipes);
             this.preferences = preferences == null
                     ? PlanningPreferences.empty() : preferences;
+            this.sourceBudget = sources == null ? null : new FrozenMaterialBudget(sources, budgetCheck);
+        }
+
+        /** 方块在预览树当前口径下的可用库存（基础库存 + 已物化增量）。 */
+        private long packedStockAcross(IngredientRef input) {
+            long total = 0L;
+            for (MaterialRef alternative : input.alternatives()) {
+                total = saturatedAdd(total, currentCount(alternative));
+            }
+            return total;
         }
 
         private long currentCount(MaterialRef material) {
@@ -3736,6 +4064,11 @@ public final class PureRecipePlanner {
                 budgetCheck.run();
                 List<RecipeNode> candidates = partialCandidates(alternative, ingredient.modeAt(i)).stream()
                         .filter(recipe -> !preferences.excludes(recipe.recipeId()))
+                        // 预览树与主搜索共用零收益拆块丢弃判定，否则失败计划的合成树
+                        // 会画出主搜索已正确丢弃的「压块→拆块」探索残留。
+                        .filter(recipe -> !dropZeroGainUnpacking(recipe, alternative,
+                                packed -> partialCandidates(packed, NbtMatchMode.ANY),
+                                this::packedStockAcross, sourceBudget))
                         .toList();
                 ResourceLocation forced = ForcedRecipeGraphProjector
                         .forcedRecipeFor(alternative, forcedRecipes);
@@ -3743,7 +4076,9 @@ public final class PureRecipePlanner {
                     candidates = candidates.stream()
                             .filter(recipe -> recipe.recipeId().equals(forced))
                             .toList();
-                } else if (preferences.isNoRecipe(alternative)) {
+                } else if (preferences.isNoRecipe(alternative)
+                        || preferences.isDirectBuy(alternative) && sourceBudget != null
+                                && sourceBudget.offersItem(alternative.itemId())) {
                     candidates = List.of();
                 }
                 for (RecipeNode recipe : candidates) {

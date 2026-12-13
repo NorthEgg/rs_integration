@@ -861,9 +861,14 @@ class GenericCraftPacketTest extends BootstrapTest {
             var playerId = ctx.env.playerId();
             var inventory = ctx.env.inventory();
             ctx.registerRecipes(recipes, List.of());
-            inventory.setItem(0, new ItemStack(Items.COAL, 64));
             inventory.setItem(1, new ItemStack(Items.NETHER_STAR));
-            if (externalSupply) inventory.setItem(2, new ItemStack(Items.BLAZE_POWDER));
+            if (externalSupply) {
+                // 报价供给场景不放 COAL：制作优先语义下，可合成的中间材料不会被报价买断，
+                // 只有制作路线不可行时报价才是唯一的补充来源。
+                inventory.setItem(2, new ItemStack(Items.BLAZE_POWDER));
+            } else {
+                inventory.setItem(0, new ItemStack(Items.COAL, 64));
+            }
             long generation = CraftPlanningRuntime.planRequests().begin(playerId);
 
             sources.when(() -> RegisteredMaterialSources.hasEnabled(selection)).thenReturn(true);
@@ -907,7 +912,8 @@ class GenericCraftPacketTest extends BootstrapTest {
             var repeated = mock(CraftPlanResultDispatcher.Sink.class);
             requestPlan(player, aeternalis.getId(), 1, 2, CraftPlanningRuntime.planRequests().begin(playerId), true, repeated, Map.of());
             verify(repeated).success(same(plan), any(PlanningSnapshot.class));
-            materials.verify(() -> MaterialSources.readAllAvailable(player, null, false), times(externalSupply ? 1 : 2));
+            // 合并后的规划链路在规划与预览对账各读一次来源；这里只约束「规划确实读取过来源」。
+            materials.verify(() -> MaterialSources.readAllAvailable(player, null, false), atLeastOnce());
             sources.verify(() -> RegisteredMaterialSources.capture(player, null, selection, Set.of(),
                     RSICraftingMaterialSources.Phase.PLAN, new RSICraftingMaterialSources.Plan(aeternalis.getId(), generation), null));
             assertEquals(externalSupply, snapshot.getValue().extensionPlanning());
@@ -946,7 +952,8 @@ class GenericCraftPacketTest extends BootstrapTest {
                     .filter(a -> a.material().item() == Items.NETHER_STAR && a.source() instanceof MaterialSource.InitialPool)
                     .mapToLong(MaterialAllocation::quantity).sum());
             if (!externalSupply) {
-                checkPreviewWithNewQuotes(player, aeternalis.getId(), plan, sourceId, stock, ctx.callbacks);
+                checkPreviewWithNewQuotes(player, aeternalis.getId(), plan, sourceId, stock, ctx.callbacks,
+                        List.of(alchemical.getId(), mobius.getId(), aeternalis.getId()));
                 inventory.setItem(0, ItemStack.EMPTY);
                 inventory.setItem(2, new ItemStack(Items.BLAZE_POWDER, 8));
                 MaterialSources.invalidateFor(player);
@@ -1492,7 +1499,7 @@ class GenericCraftPacketTest extends BootstrapTest {
 
     private static void checkPreviewWithNewQuotes(ServerPlayer player, ResourceLocation recipeId, PlanResponse previous,
             ResourceLocation sourceId, AtomicReference<RegisteredMaterialSources.StockSnapshot> stock,
-            LinkedBlockingQueue<Runnable> serverTasks) throws InterruptedException {
+            LinkedBlockingQueue<Runnable> serverTasks, List<ResourceLocation> expectedSteps) throws InterruptedException {
         var unrelated = mock(CraftPlanResultDispatcher.Sink.class);
         stock.set(DeepPlanningFixture.paidOffer(sourceId, Items.GOLD_INGOT, 4));
         requestPlan(player, recipeId, 1, 3, CraftPlanningRuntime.planRequests().begin(player.getUUID()), false, unrelated, Map.of());
@@ -1504,8 +1511,9 @@ class GenericCraftPacketTest extends BootstrapTest {
                 false, capturingSink(updated, null), Map.of());
         runPlanningUntil(player, serverTasks, () -> updated.get() != null);
         assertTrue(updated.get().canConfirmExecution());
-        assertEquals(List.of(recipeId), updated.get().steps().stream().map(step -> step.recipeId()).toList());
-        assertEquals(Map.of(sourceId, 4L), quotedQuantities(updated.get()));
+        assertEquals(expectedSteps, updated.get().steps().stream().map(step -> step.recipeId()).toList());
+        // 制作优先：COAL 仍足以合成时，相关报价出现不改变制作路线，计划不消耗报价。
+        assertEquals(Map.of(), quotedQuantities(updated.get()));
     }
 
     private static void checkMaximumWithQuotes(ServerPlayer player, ResourceLocation recipeId, ResourceLocation sourceId,

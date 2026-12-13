@@ -430,6 +430,36 @@ class RoutedPlanningTest extends BootstrapTest {
         assertEquals(6L, sharesOf(r).stream().mapToLong(Share::count).sum());
     }
 
+    @Test
+    void sameTagSlotsWithoutStockKeepOneQuotedVariant() {
+        // 复现「转化桌配方四格石头」：没有实物库存、只靠扩展来源供料时，
+        // 四个同类槽位必须由同一种材料填满，不能因余额逐步不足而各拿一种变体。
+        var expensive = new MaterialRef(ResourceLocation.parse("minecraft:andesite"), "");
+        var cheap = new MaterialRef(ResourceLocation.parse("minecraft:granite"), "");
+        var tag = List.of(expensive, cheap);
+        var root = new RecipeNode(TARGET, RESULT, 1, List.of(
+                new IngredientRef(tag, 1), new IngredientRef(tag, 1),
+                new IngredientRef(tag, 1), new IngredientRef(tag, 1)));
+        var graph = new ImmutableRecipeGraph(Map.of(RESULT, List.of(root)));
+        var source = id("variant_consistency");
+        var quote = DeepPlanningFixture.pricedOffers(source, 7,
+                Map.of(Items.ANDESITE, 2L, Items.GRANITE, 1L));
+
+        var result = PureRecipePlanner.resolveWithSourceStock(graph, Map.of(), root.inputs(),
+                20, 500, 100, Long.MAX_VALUE, Set.of(RESULT), Map.of(),
+                PlanningPreferences.empty(), false, quote);
+
+        assertTrue(result.feasible(), result.toString());
+        var supplied = result.materialFlow().events().stream()
+                .filter(PureRecipePlanner.MaterialUse.class::isInstance)
+                .map(PureRecipePlanner.MaterialUse.class::cast)
+                .flatMap(use -> use.sourceShares().stream())
+                .map(share -> share.key().item())
+                .distinct()
+                .toList();
+        assertEquals(List.of(Items.GRANITE), supplied, "四个同类槽位必须由同一种材料供料");
+    }
+
     private static PlanningSnapshot mixedProducerSnapshot(boolean stocked) {
         var g = new ImmutableRecipeGraph(Map.of(RESULT, List.of(node(TARGET, RESULT, ing(1, mcMat("echo_shard")), ing(2, IRON))),
                 IRON, List.of(node(id("smelting"), IRON, ing(1, mcMat("iron_ore"))))));

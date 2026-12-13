@@ -23,7 +23,9 @@ public record PlanningPreferences(
         Map<String, RecipeChoice> recipeChoices,
         Map<String, ItemStack> ingredientChoices,
         Set<ResourceLocation> excludedRecipes,
-        MaterialSourceSelection materialSources) {
+        MaterialSourceSelection materialSources,
+        boolean budgetEscalation,
+        boolean autoSellLeftovers) {
 
     public static final int MAX_RECIPE_CHOICES = 4_096;
     public static final int MAX_INGREDIENT_CHOICES = 4_096;
@@ -45,17 +47,53 @@ public record PlanningPreferences(
     public PlanningPreferences(Map<String, RecipeChoice> recipeChoices,
                                Map<String, ItemStack> ingredientChoices,
                                Set<ResourceLocation> excludedRecipes) {
-        this(recipeChoices, ingredientChoices, excludedRecipes, MaterialSourceSelection.ALL);
+        this(recipeChoices, ingredientChoices, excludedRecipes, MaterialSourceSelection.ALL, false, false);
+    }
+
+    public PlanningPreferences(Map<String, RecipeChoice> recipeChoices,
+                               Map<String, ItemStack> ingredientChoices,
+                               Set<ResourceLocation> excludedRecipes,
+                               MaterialSourceSelection materialSources) {
+        this(recipeChoices, ingredientChoices, excludedRecipes, materialSources, false, false);
+    }
+
+    public PlanningPreferences(Map<String, RecipeChoice> recipeChoices,
+                               Map<String, ItemStack> ingredientChoices,
+                               Set<ResourceLocation> excludedRecipes,
+                               MaterialSourceSelection materialSources,
+                               boolean budgetEscalation) {
+        this(recipeChoices, ingredientChoices, excludedRecipes, materialSources, budgetEscalation, false);
     }
 
     public static PlanningPreferences empty() {
         return EMPTY;
     }
 
+    /** 返回携带预算升级开关的偏好副本，其余字段不变。 */
+    public PlanningPreferences withBudgetEscalation(boolean escalation) {
+        return escalation == budgetEscalation ? this
+                : new PlanningPreferences(recipeChoices, ingredientChoices, excludedRecipes,
+                        materialSources, escalation, autoSellLeftovers);
+    }
+
+    /** 返回携带「自动售出余料」开关的偏好副本，其余字段不变。 */
+    public PlanningPreferences withAutoSellLeftovers(boolean autoSell) {
+        return autoSell == autoSellLeftovers ? this
+                : new PlanningPreferences(recipeChoices, ingredientChoices, excludedRecipes,
+                        materialSources, budgetEscalation, autoSell);
+    }
+
     public void write(FriendlyByteBuf buf) {
-        // 默认来源保持旧编码；负数标记为携带来源选择的新快照。
-        if (!materialSources.equals(MaterialSourceSelection.ALL)) {
-            buf.writeVarInt(-1);
+        // 默认来源保持旧编码；负数哨兵扩展：-1 携带来源选择，-2 额外携带预算升级开关，
+        // -3 再额外携带「自动售出余料」等扩展标志（1 字节标志位：bit0=escalation、bit1=autoSell）。
+        if (budgetEscalation || autoSellLeftovers || !materialSources.equals(MaterialSourceSelection.ALL)) {
+            if (autoSellLeftovers) {
+                buf.writeVarInt(-3);
+                int flags = (budgetEscalation ? 1 : 0) | (autoSellLeftovers ? 2 : 0);
+                buf.writeByte(flags);
+            } else {
+                buf.writeVarInt(budgetEscalation ? -2 : -1);
+            }
             buf.writeByte(materialSources.mask());
         }
         buf.writeVarInt(recipeChoices.size());
@@ -79,6 +117,18 @@ public record PlanningPreferences(
     public static PlanningPreferences read(FriendlyByteBuf buf) {
         int recipeCount = buf.readVarInt();
         MaterialSourceSelection sources = MaterialSourceSelection.ALL;
+        boolean escalation = false;
+        boolean autoSell = false;
+        if (recipeCount == -3) {
+            int flags = buf.readUnsignedByte();
+            escalation = (flags & 1) != 0;
+            autoSell = (flags & 2) != 0;
+            recipeCount = -1;
+        }
+        if (recipeCount == -2) {
+            escalation = true;
+            recipeCount = -1;
+        }
         if (recipeCount == -1) {
             sources = MaterialSourceSelection.fromMask(buf.readUnsignedByte());
             recipeCount = buf.readVarInt();
@@ -112,10 +162,11 @@ public record PlanningPreferences(
         for (int i = 0; i < excludedCount; i++) {
             excluded.add(buf.readResourceLocation());
         }
-        return new PlanningPreferences(recipes, ingredients, excluded, sources);
+        return new PlanningPreferences(recipes, ingredients, excluded, sources, escalation, autoSell);
     }
 
     public boolean isEmpty() {
+        // 预算升级与自动售出是请求策略而非偏好内容，不计入空判定，避免默认值变化破坏缓存共享。
         return recipeChoices.isEmpty() && ingredientChoices.isEmpty() && excludedRecipes.isEmpty()
                 && materialSources.equals(MaterialSourceSelection.ALL);
     }
@@ -169,6 +220,15 @@ public record PlanningPreferences(
 
     public boolean isNoRecipe(MaterialRef output) {
         return choiceFor(output) == RecipeChoice.NoRecipe.INSTANCE;
+    }
+
+    /** 「直接兑换」偏好：跳过该物品的制作路线，直接按扩展来源（EMC）兑换。 */
+    public boolean isDirectBuy(ItemStack output) {
+        return choiceFor(output) == RecipeChoice.DirectBuy.INSTANCE;
+    }
+
+    public boolean isDirectBuy(MaterialRef output) {
+        return choiceFor(output) == RecipeChoice.DirectBuy.INSTANCE;
     }
 
     @Nullable

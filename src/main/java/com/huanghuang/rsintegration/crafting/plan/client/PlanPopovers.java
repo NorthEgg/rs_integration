@@ -36,8 +36,9 @@ public final class PlanPopovers {
     enum Kind { NONE, QUANTITY, SOURCES, MACHINES }
 
     record View(PlanWorkspaceLayout workspace, @Nullable Rect anchor, MaterialSourceSelection sources,
-                boolean multipleNetworks, List<MachineCandidateView> candidates, MachineSelectionMode machineMode,
-                int selectedMachine, boolean calculating, boolean canOpenMachine) {}
+                boolean multipleNetworks, boolean projecteSource, List<MachineCandidateView> candidates,
+                MachineSelectionMode machineMode, int selectedMachine, boolean calculating,
+                boolean canOpenMachine) {}
 
     record Actions(IntConsumer adjustQuantity, Consumer<Source> toggleSource, Runnable cycleStorage,
                    Runnable openMachine, BiConsumer<MachineSelectionMode, Integer> selectMachine) {}
@@ -124,8 +125,8 @@ public final class PlanPopovers {
                     }
                 }
                 case SOURCES -> {
-                    for (Source s : Source.values()) if (sourceRow(b, s).contains(x, y)) { actions.toggleSource().accept(s); return true; }
-                    if (view.multipleNetworks() && networkButton(b).contains(x, y)) actions.cycleStorage().run();
+                    for (Source s : visibleSources(view)) if (sourceRow(b, s).contains(x, y)) { actions.toggleSource().accept(s); return true; }
+                    if (view.multipleNetworks() && networkButton(b, visibleSources(view).size()).contains(x, y)) actions.cycleStorage().run();
                 }
                 case MACHINES -> clickMachines(view, font, b, x, y);
                 case NONE -> {}
@@ -166,8 +167,24 @@ public final class PlanPopovers {
         machineScroll.setExtent(count == 0 ? 0 : count * MACHINE_ROW_PITCH - 3, Math.max(1, list.height() - 6));
     }
 
+    /** 未安装 ProjectE 时不显示 EMC 来源；该行总是排在最后。 */
+    static List<Source> visibleSources(View view) {
+        List<Source> sources = new java.util.ArrayList<>(List.of(Source.values()));
+        if (!view.projecteSource()) sources.remove(Source.PROJECTE_EMC);
+        return sources;
+    }
+
+    static int countEnabledSources(MaterialSourceSelection sources, boolean projecteSource) {
+        int count = 0;
+        for (Source source : Source.values()) {
+            if (source == Source.PROJECTE_EMC && !projecteSource) continue;
+            if (sources.includes(source)) count++;
+        }
+        return count;
+    }
+
     private static Rect sourceRow(Rect m, Source s) { return new Rect(m.x() + 6, m.y() + 23 + s.ordinal() * 21, m.width() - 12, 18); }
-    private static Rect networkButton(Rect m) { return new Rect(m.x() + 6, m.y() + 91, m.width() - 12, 20); }
+    private static Rect networkButton(Rect m, int rows) { return new Rect(m.x() + 6, m.y() + 23 + rows * 21 + 4, m.width() - 12, 20); }
     private static Rect machineOpenButton(Rect pop, Font f, String t) {
         int w = Math.min(72, Math.max(46, f.width(t) + 10));
         return new Rect(pop.right() - 6 - w, pop.y() + 5, w, 18);
@@ -229,9 +246,25 @@ public final class PlanPopovers {
     }
 
     private Rect sourcesBounds(View view) {
-        int desiredW = view.anchor() != null ? Math.max(176, view.anchor().width() + 28) : 184;
-        int w = Math.min(desiredW, Math.max(140, view.workspace().frame().width() - 16));
-        return anchoredPopover(view.workspace(), view.anchor(), w, view.multipleNetworks() ? 116 : 88, 92, true);
+        PlanWorkspaceLayout workspace = view.workspace();
+        Rect anchor = view.anchor();
+        int desiredW = anchor != null ? Math.max(176, anchor.width() + 28) : 184;
+        int w = Math.min(desiredW, Math.max(140, workspace.frame().width() - 16));
+        int rows = visibleSources(view).size();
+        int h = 25 + rows * 21 + (view.multipleNetworks() ? 28 : 0);
+        if (anchor != null) {
+            int x = Math.max(workspace.frame().x() + 4, Math.min(workspace.frame().right() - w - 4, anchor.right() - w));
+            if (anchor.bottom() + 4 + h <= workspace.frame().bottom() - 4) {
+                return new Rect(x, anchor.bottom() + 4, w, h);
+            }
+            if (anchor.y() - 4 - h >= workspace.header().bottom() + 4) {
+                return new Rect(x, anchor.y() - 4 - h, w, h);
+            }
+        }
+        int x = Math.max(workspace.frame().x() + 4, workspace.inspector().x() - w - 6);
+        int rawY = anchor != null ? anchor.y() - 4 : workspace.inspector().y() + 92;
+        int y = Math.max(workspace.header().bottom() + 4, Math.min(workspace.frame().bottom() - h - 4, rawY));
+        return new Rect(x, y, w, h);
     }
 
     private Rect machinesBounds(View view) {
@@ -266,10 +299,13 @@ public final class PlanPopovers {
         Rect menu = sourcesBounds(view);
         renderElevated(g, 600, () -> {
             drawPopoverPanel(g, view.workspace(), menu, view.anchor(), false);
-            chrome.label(g, I18n.get("rsi.plan.sources.label") + " (" + countEnabledSources(view.sources()) + "/3)",
+            List<Source> sources = visibleSources(view);
+            chrome.label(g, I18n.get("rsi.plan.sources.label") + " ("
+                            + countEnabledSources(view.sources(), view.projecteSource())
+                            + "/" + sources.size() + ")",
                     menu.x() + 7, PlanUiDraw.textCenterY(font, menu.y() + 2, 16), menu.width() - 14, Color.ACCENT);
             g.fill(menu.x() + 6, menu.y() + 19, menu.right() - 6, menu.y() + 20, Color.BORDER.value());
-            for (Source src : Source.values()) {
+            for (Source src : sources) {
                 boolean sel = view.sources().includes(src);
                 Rect row = sourceRow(menu, src);
                 boolean hov = row.contains(mx, my);
@@ -290,18 +326,20 @@ public final class PlanPopovers {
                         case INVENTORY -> "rsi.plan.tooltip.source_inventory_desc";
                         case STORAGE_NETWORK -> "rsi.plan.tooltip.source_storage_desc";
                         case BACKPACKS -> "rsi.plan.tooltip.source_backpacks_desc";
+                        case PROJECTE_EMC -> "rsi.plan.tooltip.source_projecte_desc";
                     };
                     tooltip = PlanTooltips.action(key, desc, "rsi.plan.tooltip.source_toggle_hint");
                 }
             }
             if (view.multipleNetworks()) {
-                g.fill(menu.x() + 6, menu.y() + 87, menu.right() - 6, menu.y() + 88, Color.BORDER.value());
-                Rect nb = networkButton(menu);
-                boolean hov = nb.contains(mx, my);
+                int divY = menu.y() + 24 + sources.size() * 21;
+                g.fill(menu.x() + 6, divY, menu.right() - 6, divY + 1, Color.BORDER.value());
+                Rect nb = networkButton(menu, sources.size());
+                boolean hovNet = nb.contains(mx, my);
                 PlanUiDraw.bevelButton(g, nb.x(), nb.y(), nb.width(), nb.height(),
-                        hov ? Color.HOVER.value() : Color.SURFACE.value(), hov ? Color.ACTIVE_BORDER.value() : Color.BORDER.value(), false);
+                        hovNet ? Color.HOVER.value() : Color.SURFACE.value(), hovNet ? Color.ACTIVE_BORDER.value() : Color.BORDER.value(), false);
                 chrome.label(g, dest + " ↔", nb.x() + 6, PlanUiDraw.textCenterY(font, nb.y(), nb.height()), nb.width() - 12, Color.ACCENT);
-                if (hov) tooltip = PlanTooltips.of(PlanTooltips.title("rsi.plan.tooltip.cycle_network_title"),
+                if (hovNet) tooltip = PlanTooltips.of(PlanTooltips.title("rsi.plan.tooltip.cycle_network_title"),
                         PlanTooltips.body("rsi.plan.tooltip.cycle_network_body", dest), PlanTooltips.hint("rsi.plan.tooltip.cycle_network"));
             }
         });

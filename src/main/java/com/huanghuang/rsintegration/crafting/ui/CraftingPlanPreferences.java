@@ -40,8 +40,12 @@ public final class CraftingPlanPreferences {
                     Map<String, RecipeChoice> recipeChoices,
                     Map<String, ItemStack> ingredientChoices,
                     Set<String> excludedRecipes,
-                    MaterialSourceSelection materialSources) {
-        public Snapshot {            materialSources = materialSources == null ? MaterialSourceSelection.ALL : materialSources;
+                    MaterialSourceSelection materialSources,
+                    boolean budgetEscalation,
+                    boolean autoSellLeftovers) {
+        public Snapshot {
+            materialSources = materialSources == null
+                    ? MaterialSourceSelection.defaults() : materialSources;
             outputDestination = outputDestination == null
                     ? OutputDestination.RS_NETWORK : outputDestination;
             recipeChoices = recipeChoices == null
@@ -51,24 +55,29 @@ public final class CraftingPlanPreferences {
                     ? Set.of() : Set.copyOf(excludedRecipes);
         }
 
-        public Snapshot(OutputDestination outputDestination, Map<String, RecipeChoice> recipeChoices,                 Map<String, ItemStack> ingredientChoices, Set<String> excludedRecipes) {
+        public Snapshot(OutputDestination outputDestination, Map<String, RecipeChoice> recipeChoices,
+                 Map<String, ItemStack> ingredientChoices, Set<String> excludedRecipes) {
             this(outputDestination, recipeChoices, ingredientChoices, excludedRecipes,
-                    MaterialSourceSelection.ALL);
+                    MaterialSourceSelection.defaults(), true, false);
         }
 
-        public static Snapshot empty() {            return new Snapshot(OutputDestination.RS_NETWORK, Map.of(), Map.of(), Set.of());
+        public static Snapshot empty() {
+            return new Snapshot(OutputDestination.RS_NETWORK, Map.of(), Map.of(), Set.of());
         }
 
-        public PlanningPreferences toPlanningPreferences() {            Set<ResourceLocation> excluded = new LinkedHashSet<>();
+        public PlanningPreferences toPlanningPreferences() {
+            Set<ResourceLocation> excluded = new LinkedHashSet<>();
             for (String value : excludedRecipes) {
                 ResourceLocation id = ResourceLocation.tryParse(value);
                 if (id != null) excluded.add(id);
             }
-            return new PlanningPreferences(recipeChoices, ingredientChoices, excluded, materialSources);
+            return new PlanningPreferences(recipeChoices, ingredientChoices, excluded, materialSources,
+                    budgetEscalation, autoSellLeftovers);
         }
     }
 
-    public static synchronized Snapshot load(Path path) {        if (path == null || !Files.isRegularFile(path)) return Snapshot.empty();
+    public static synchronized Snapshot load(Path path) {
+        if (path == null || !Files.isRegularFile(path)) return Snapshot.empty();
         try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
             JsonObject root = GSON.fromJson(reader, JsonObject.class);
             if (root == null) return Snapshot.empty();
@@ -85,13 +94,16 @@ public final class CraftingPlanPreferences {
                     readRecipeChoices(root.getAsJsonObject("recipeChoices")),
                     readIngredientChoices(root.getAsJsonObject("ingredientChoices")),
                     readStringSet(root.getAsJsonArray("excludedRecipes")),
-                    readMaterialSources(root.get("materialSources")));
+                    readMaterialSources(root.get("materialSources")),
+                    readBudgetEscalation(root),
+                    readAutoSellLeftovers(root));
         } catch (Exception ignored) {
             return Snapshot.empty();
         }
     }
 
-    public static synchronized boolean save(Path path, Snapshot snapshot) {        if (path == null || snapshot == null) return false;
+    public static synchronized boolean save(Path path, Snapshot snapshot) {
+        if (path == null || snapshot == null) return false;
         Path temporary = path.resolveSibling(path.getFileName() + ".tmp");
         try {
             Path parent = path.getParent();
@@ -103,10 +115,13 @@ public final class CraftingPlanPreferences {
             sources.addProperty("inventory", snapshot.materialSources().inventory());
             sources.addProperty("storageNetwork", snapshot.materialSources().storageNetwork());
             sources.addProperty("backpacks", snapshot.materialSources().backpacks());
+            sources.addProperty("projecteEmc", snapshot.materialSources().projecteEmc());
             root.add("materialSources", sources);
             root.add("recipeChoices", writeRecipeChoices(snapshot.recipeChoices()));
             root.add("ingredientChoices", writeIngredientChoices(snapshot.ingredientChoices()));
             root.add("excludedRecipes", writeStringSet(snapshot.excludedRecipes()));
+            root.addProperty("budgetEscalation", snapshot.budgetEscalation());
+            root.addProperty("autoSellLeftovers", snapshot.autoSellLeftovers());
             try (Writer writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
                 GSON.toJson(root, writer);
                 writer.flush();
@@ -123,67 +138,155 @@ public final class CraftingPlanPreferences {
         }
     }
 
-    public static OutputDestination loadOutputDestination(Path path) {        return load(path).outputDestination();
+    public static OutputDestination loadOutputDestination(Path path) {
+        return load(path).outputDestination();
     }
 
-    public static boolean saveOutputDestination(Path path, OutputDestination destination) {        Snapshot current = load(path);
+    /** 读取「自动售出」开关；缺省关闭（有代价操作，任务收尾把中间产物余料卖回换 EMC）。 */
+    public static boolean loadAutoSellLeftovers(Path path) {
+        return load(path).autoSellLeftovers();
+    }
+
+    public static boolean saveAutoSellLeftovers(Path path, boolean enabled) {
+        Snapshot current = load(path);
+        return save(path, new Snapshot(current.outputDestination(), current.recipeChoices(),
+                current.ingredientChoices(), current.excludedRecipes(), current.materialSources(),
+                current.budgetEscalation(), enabled));
+    }
+
+    public static boolean saveOutputDestination(Path path, OutputDestination destination) {
+        Snapshot current = load(path);
         return save(path, new Snapshot(destination, current.recipeChoices(),
-                current.ingredientChoices(), current.excludedRecipes(), current.materialSources()));
+                current.ingredientChoices(), current.excludedRecipes(), current.materialSources(),
+                current.budgetEscalation(), current.autoSellLeftovers()));
     }
 
-    public static boolean saveRecipeChoice(Path path, String key, @Nullable RecipeChoice choice) {        if (key == null || key.isBlank()) return false;
+    public static boolean saveRecipeChoice(Path path, String key, @Nullable RecipeChoice choice) {
+        if (key == null || key.isBlank()) return false;
         Snapshot current = load(path);
         Map<String, RecipeChoice> choices = new LinkedHashMap<>(current.recipeChoices());
         if (choice == null) choices.remove(key);
         else choices.put(key, choice);
         return save(path, new Snapshot(current.outputDestination(), choices,
-                current.ingredientChoices(), current.excludedRecipes(), current.materialSources()));
+                current.ingredientChoices(), current.excludedRecipes(), current.materialSources(),
+                current.budgetEscalation(), current.autoSellLeftovers()));
     }
 
-    public static boolean saveRecipeChoice(Path path, String key, @Nullable String recipeId) {        return saveRecipeChoice(path, key, RecipeChoice.parse(recipeId));
+    public static boolean saveRecipeChoice(Path path, String key, @Nullable String recipeId) {
+        return saveRecipeChoice(path, key, RecipeChoice.parse(recipeId));
     }
 
-    public static boolean saveIngredientChoice(Path path, String key, @Nullable ItemStack stack) {        if (key == null || key.isBlank()) return false;
+    public static boolean saveIngredientChoice(Path path, String key, @Nullable ItemStack stack) {
+        if (key == null || key.isBlank()) return false;
         Snapshot current = load(path);
         Map<String, ItemStack> choices = new LinkedHashMap<>(current.ingredientChoices());
         if (stack == null || stack.isEmpty()) choices.remove(key);
         else choices.put(key, stack.copyWithCount(1));
         return save(path, new Snapshot(current.outputDestination(), current.recipeChoices(),
-                choices, current.excludedRecipes(), current.materialSources()));
+                choices, current.excludedRecipes(), current.materialSources(),
+                current.budgetEscalation(), current.autoSellLeftovers()));
     }
 
     private static volatile Runnable onExcludedChanged = () -> {};
 
-    public static void setOnExcludedChanged(Runnable listener) {        onExcludedChanged = listener == null ? () -> {} : listener;
+    public static void setOnExcludedChanged(Runnable listener) {
+        onExcludedChanged = listener == null ? () -> {} : listener;
     }
 
-    public static boolean setExcluded(Path path, String recipeId, boolean excluded) {        if (recipeId == null || recipeId.isBlank()) return false;
+    public static boolean setExcluded(Path path, String recipeId, boolean excluded) {
+        if (recipeId == null || recipeId.isBlank()) return false;
         Snapshot current = load(path);
         Set<String> values = new LinkedHashSet<>(current.excludedRecipes());
         if (excluded) values.add(recipeId);
         else values.remove(recipeId);
         boolean saved = save(path, new Snapshot(current.outputDestination(),
-                current.recipeChoices(), current.ingredientChoices(), values, current.materialSources()));
+                current.recipeChoices(), current.ingredientChoices(), values, current.materialSources(),
+                current.budgetEscalation(), current.autoSellLeftovers()));
         if (saved) onExcludedChanged.run();
         return saved;
     }
 
-    public static boolean saveMaterialSources(Path path, MaterialSourceSelection sources) {        Snapshot current = load(path);
+    public static boolean saveMaterialSources(Path path, MaterialSourceSelection sources) {
+        Snapshot current = load(path);
         return save(path, new Snapshot(current.outputDestination(), current.recipeChoices(),
-                current.ingredientChoices(), current.excludedRecipes(), sources));
+                current.ingredientChoices(), current.excludedRecipes(), sources,
+                current.budgetEscalation(), current.autoSellLeftovers()));
+    }
+
+    /** 统计当前保存的「仅使用库存」约束数量。 */
+    public static int countNoRecipeChoices(Path path) {
+        int count = 0;
+        for (RecipeChoice choice : load(path).recipeChoices().values()) {
+            if (choice == RecipeChoice.NoRecipe.INSTANCE) count++;
+        }
+        return count;
+    }
+
+    /** 清除全部「仅使用库存」约束，返回清除的数量；保存失败返回 -1，无约束返回 0。 */
+    public static int clearNoRecipeChoices(Path path) {
+        return clearSentinelChoices(path, RecipeChoice.NoRecipe.INSTANCE);
+    }
+
+    /** 统计当前保存的「直接兑换」约束数量。 */
+    public static int countDirectBuyChoices(Path path) {
+        int count = 0;
+        for (RecipeChoice choice : load(path).recipeChoices().values()) {
+            if (choice == RecipeChoice.DirectBuy.INSTANCE) count++;
+        }
+        return count;
+    }
+
+    /** 清除全部「直接兑换」约束，返回清除的数量；保存失败返回 -1，无约束返回 0。 */
+    public static int clearDirectBuyChoices(Path path) {
+        return clearSentinelChoices(path, RecipeChoice.DirectBuy.INSTANCE);
+    }
+
+    private static int clearSentinelChoices(Path path, RecipeChoice sentinel) {
+        Snapshot current = load(path);
+        Map<String, RecipeChoice> kept = new LinkedHashMap<>();
+        int removed = 0;
+        for (Map.Entry<String, RecipeChoice> entry : current.recipeChoices().entrySet()) {
+            if (entry.getValue() == sentinel) removed++;
+            else kept.put(entry.getKey(), entry.getValue());
+        }
+        if (removed == 0) return 0;
+        boolean saved = save(path, new Snapshot(current.outputDestination(), kept,
+                current.ingredientChoices(), current.excludedRecipes(), current.materialSources(),
+                current.budgetEscalation(), current.autoSellLeftovers()));
+        return saved ? removed : -1;
     }
 
     private static MaterialSourceSelection readMaterialSources(@Nullable JsonElement value) {
-        if (value == null || !value.isJsonObject()) return MaterialSourceSelection.ALL;
+        if (value == null || !value.isJsonObject()) return MaterialSourceSelection.defaults();
         JsonObject sources = value.getAsJsonObject();
         return new MaterialSourceSelection(readSource(sources, "inventory"),
-                readSource(sources, "storageNetwork"), readSource(sources, "backpacks"));
+                readSource(sources, "storageNetwork"), readSource(sources, "backpacks"),
+                // 安装 ProjectE 时新偏好默认使用 EMC 来源；没有记录的老文件同样按安装情况取值。
+                readSource(sources, "projecteEmc", MaterialSourceSelection.projecteAvailable()));
+    }
+
+    /** 老偏好文件没有该字段时默认开启：规划撞限自动加大预算重试，无需改配置。 */
+    private static boolean readBudgetEscalation(JsonObject root) {
+        JsonElement value = root.get("budgetEscalation");
+        return value == null || !value.isJsonPrimitive()
+                || !value.getAsJsonPrimitive().isBoolean() || value.getAsBoolean();
+    }
+
+    /** 老偏好文件没有该字段时默认关闭：自动售出属有代价操作，须玩家显式开启。 */
+    private static boolean readAutoSellLeftovers(JsonObject root) {
+        JsonElement value = root.get("autoSellLeftovers");
+        return value != null && value.isJsonPrimitive()
+                && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
     }
 
     private static boolean readSource(JsonObject sources, String key) {
+        return readSource(sources, key, true);
+    }
+
+    private static boolean readSource(JsonObject sources, String key, boolean fallback) {
         JsonElement value = sources.get(key);
         return value == null || !value.isJsonPrimitive()
-                || !value.getAsJsonPrimitive().isBoolean() || value.getAsBoolean();
+                || !value.getAsJsonPrimitive().isBoolean() ? fallback : value.getAsBoolean();
     }
 
     private static Map<String, RecipeChoice> readRecipeChoices(@Nullable JsonObject object) {

@@ -73,13 +73,68 @@ class PlanMaterialBillTest extends BootstrapTest {
         assertTrue(MissingMaterialBookmarkList.from(dec).isEmpty()); assertFalse(dec.canConfirmExecution());
     }
 
-    @Test void missingRootIsBilledOnceAndFillingItsStockRequiresReplanning() {
-        var iron = st(Items.IRON_INGOT);
-        var g = new PlanGraphView(1, List.of(), List.of(), List.of(new PlanGraphView.RootView(iron, 5, 3, List.of(new PlanGraphView.RootEdgeView(PlanGraphView.SourceView.fromInitial(), iron, 2)))), List.of(), List.of());
-        var bill = PlanMaterialSummary.summarize(Map.of(), Map.of(), Map.of(Items.IRON_INGOT, 2L), Map.of(sk(iron), 2L), iron, List.of(), 1, g, true);
-        assertEquals(new PlanResponse.Availability(5, 2, 3), bill.materials().get(ik(iron)));
-        var inv = new PreviewInventoryModel(new PlanResponse(false, "", iron, List.of(), bill.materials(), List.of(), "test:target", null, null, 0, 0, 0, List.of(), 1, null, null, null, 0L, false, false, false, null, Set.of(), Map.of(), null, g));
-        inv.update(ik(iron), 5); assertEquals(PreviewInventoryModel.Status.REPLAN, inv.status());
+    @Test
+    void resolverShortageMergesIntoTheOnlySameItemRowWhenKeysDifferByTag() {
+        // 实测转化桌失败计划：缺少材料里出现两行石头（缺 8 与缺 4）。规划器缺料键用
+        // MaterialRef 代表堆（无 NBT），展示行用步骤输入堆（严格 NBT 配料带 tag），
+        // 同一物品的缺口被拆成两行。缺料键精确未命中且同物品唯一展示行存在时并入该行。
+        var plain = new ItemStack(Items.STONE);
+        var tagged = plain.copy();
+        tagged.getOrCreateTag().putString("pack", "prefab");
+        var step = new PlanStep(TARGET, new ItemStack(Items.DIAMOND), 1, List.of())
+                .withTraceInputs(List.of(new PlanStep.TraceInput(tagged, 4, DemandRole.CONSUMED, -1)));
+        var shortageKey = IngredientKey.of(plain);
+        var bill = PlanMaterialSummary.summarize(
+                Map.of(Items.STONE, 4L),
+                Map.of(Items.STONE, Ingredient.of(tagged)),
+                Map.of(), Map.of(),
+                new ItemStack(Items.DIAMOND), List.of(step), 1, null, true,
+                Map.of(shortageKey, 8L));
+        var stoneRows = bill.materials().keySet().stream()
+                .filter(key -> key.item() == Items.STONE).toList();
+        assertEquals(1, stoneRows.size(), "同一物品的缺料不得拆成两行：" + bill.materials());
+        assertEquals(new PlanResponse.Availability(8, 0, 8), bill.materials().get(stoneRows.get(0)));
+    }
+
+    @Test
+    void resolverShortageFoldsVariantReplayRowOfTheSameIngredientSlot() {
+        // 实测转化桌失败计划：neededCounts 步骤重放在无库存时把石头族标签槽落到代表
+        // 变体（goety:highrock 4），而规划器缺料把同一槽位（根槽位 4 + 合成表 4 = 8）
+        // 记在 minecraft:stone 名下，界面出现「缺 8」与「缺 4」两行。变体行的配料
+        // 接受缺料代表堆时视为同一槽位的重复记账，折叠进缺料行。
+        var stone = new ItemStack(Items.STONE);
+        var sibling = new ItemStack(Items.ANDESITE);
+        var family = Ingredient.of(stone, sibling);
+        var step = new PlanStep(TARGET, new ItemStack(Items.DIAMOND), 1, List.of())
+                .withTraceInputs(List.of(new PlanStep.TraceInput(stone, 8, DemandRole.CONSUMED, -1)));
+        var bill = PlanMaterialSummary.summarize(
+                Map.of(Items.ANDESITE, 4L),
+                Map.of(Items.ANDESITE, family),
+                Map.of(), Map.of(),
+                new ItemStack(Items.DIAMOND), List.of(step), 1, null, true,
+                Map.of(IngredientKey.of(stone), 8L));
+        var stoneFamilyRows = bill.materials().keySet().stream()
+                .filter(key -> key.item() == Items.STONE || key.item() == Items.ANDESITE).toList();
+        assertEquals(List.of(IngredientKey.of(stone)), stoneFamilyRows,
+                "同一配料槽位的变体重放行应被缺料行折叠：" + bill.materials());
+        assertEquals(new PlanResponse.Availability(8, 0, 8), bill.materials().get(IngredientKey.of(stone)));
+    }
+
+    @Test
+    void missingRootIsBilledOnceAndFillingItsStockRequiresReplanning() {
+        ItemStack iron = new ItemStack(Items.IRON_INGOT);
+        var root = new PlanGraphView.RootView(iron, 5, 3, List.of(new PlanGraphView.RootEdgeView(
+                PlanGraphView.SourceView.fromInitial(), iron, 2)));
+        var graph = new PlanGraphView(1, List.of(), List.of(), List.of(root), List.of(), List.of());
+        var bill = PlanMaterialSummary.summarize(Map.of(), Map.of(), Map.of(Items.IRON_INGOT, 2L),
+                Map.of(StackKey.of(iron, true), 2L), iron, List.of(), 1, graph, true);
+        assertEquals(new PlanResponse.Availability(5, 2, 3), bill.materials().get(IngredientKey.of(iron)));
+        var plan = new PlanResponse(false, "", iron, List.of(), bill.materials(), List.of(), "test:target",
+                null, null, 0, 0, 0, List.of(), 1, null, null, null, 0L, false, false, false,
+                null, Set.of(), Map.of(), null, graph);
+        var inventory = new PreviewInventoryModel(plan);
+        inventory.update(IngredientKey.of(iron), 5);
+        assertEquals(PreviewInventoryModel.Status.REPLAN, inventory.status());
     }
 
     @Test void allRawMaterialsAvailableMakesZeroStockIntermediateReadyWithoutWarnings() {

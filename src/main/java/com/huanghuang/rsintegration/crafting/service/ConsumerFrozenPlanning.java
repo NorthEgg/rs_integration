@@ -104,8 +104,7 @@ public final class ConsumerFrozenPlanning {
         }
         var graph = LockedRecipeProjection.freeze(player, binding.graph(), id, needsTerminal, locks);
         if (needsTerminal) graph = removeTerminalProducer(graph, id);
-        var sources = MaterialSourceSelection.fromMask(
-                MaterialSourceSelection.current().mask() & preferences.materialSources().mask());
+        var sources = MaterialSourceSelection.effective(preferences.materialSources());
         var quote = RegisteredMaterialSources.capture(player, endpoint, sources, Set.of(),
                 RSICraftingMaterialSources.Phase.PLAN, new RSICraftingMaterialSources.Plan(id, 0L), null);
         var snapshot = PlanningSnapshotFactory.capture(player.getUUID(), 0L, id, available, forced, graph,

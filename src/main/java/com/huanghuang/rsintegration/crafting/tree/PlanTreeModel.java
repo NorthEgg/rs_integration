@@ -755,6 +755,30 @@ public final class PlanTreeModel {
         return null;
     }
 
+    /**
+     * 材料账单按需求侧身份记录，树节点按实际供料变体记录：同一配料槽接受多个候选
+     * （标签配料）时，账单里的键可能与树上任何一个节点的键都不相等，点击材料就找不到
+     * 对应的步骤。精确键未命中时退回按物品匹配，并优先选择可操作的步骤节点。
+     */
+    @Nullable
+    public PlanTreeNode findBestMatch(IngredientKey key) {
+        PlanTreeNode exact = findByKey(root, key);
+        if (exact != null) return exact;
+        PlanTreeNode fallback = findByItem(root, key, true);
+        return fallback != null ? fallback : findByItem(root, key, false);
+    }
+
+    @Nullable
+    private static PlanTreeNode findByItem(PlanTreeNode node, IngredientKey key, boolean requireStep) {
+        if (node.key.item() == key.item()
+                && (!requireStep || node.step != null && !node.referenceOnly)) return node;
+        for (PlanTreeNode child : node.children) {
+            PlanTreeNode hit = findByItem(child, key, requireStep);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
     // ── State reconciliation helpers (camera state lives on the screen) ──
 
     /** Stable collapse identity: DAG nodes use NodeId; legacy/raw nodes fall back to item identity. */

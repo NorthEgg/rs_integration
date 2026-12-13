@@ -79,6 +79,7 @@ import com.huanghuang.rsintegration.core.RsiCore;
 import com.huanghuang.rsintegration.storage.StorageNetworkDescriptor;
 import com.huanghuang.rsintegration.storage.StorageReference;
 import com.huanghuang.rsintegration.util.ItemStackUtils;
+import com.huanghuang.rsintegration.util.SupplyDebugLog;
 import com.huanghuang.rsintegration.util.LogSampler;
 import com.huanghuang.rsintegration.util.ModIds;
 import com.huanghuang.rsintegration.util.metrics.PerformanceMonitor;
@@ -223,7 +224,8 @@ public final class CraftPlanningApplicationService {
             Map<String, ItemStack> materialLocks,
             long confirmedPreviewRequestId) {
         return findValidatedExecutionPlan(player, recipeId, forcedRecipes, repeatCount, targetOutput,
-                modType, dimension, position, storageReference, materialLocks, confirmedPreviewRequestId, false);
+                modType, dimension, position, storageReference, materialLocks, confirmedPreviewRequestId, false,
+                PlanningPreferences.empty());
     }
 
     public static ExecutionPlanLookup findValidatedExecutionPlan(
@@ -232,11 +234,16 @@ public final class CraftPlanningApplicationService {
             @Nullable ItemStack targetOutput, @Nullable ModType modType,
             @Nullable ResourceLocation dimension, @Nullable BlockPos position,
             @Nullable StorageReference storageReference, Map<String, ItemStack> materialLocks,
-            long confirmedPreviewRequestId, boolean inferMode) {
+            long confirmedPreviewRequestId, boolean inferMode, PlanningPreferences preferences) {
+        PlanningPreferences selected = preferences == null ? PlanningPreferences.empty() : preferences;
         boolean alchemy = modType != null && ModIds.ID_EMBERS_ALCHEMY.equals(modType.id());
+        // 与规划入口（tryBuildPlan.withIngredientChoices）同源：预览缓存键带的是
+        // 「会话锁 + 持久化材质偏好」合并后的锁，确认时只合并客户端原始锁会导致
+        // 键不匹配，表现为所有计划点合成都报「无法执行这份计划」。
+        Map<String, ItemStack> effectiveLocks = withIngredientChoices(materialLocks, selected.ingredientChoices());
         PlanCache.Key exactKey = CraftPlanCacheKeys.key(
                 player.getUUID(), recipeId, forcedRecipes, repeatCount,
-                targetOutput, modType, materialLocks, PlanningPreferences.empty(),
+                targetOutput, modType, effectiveLocks, PlanningPreferences.empty(),
                 alchemy && !InferenceModeHooks.usesSeedCalculation(ModIds.ID_EMBERS_ALCHEMY, inferMode));
         PlanCache cache = CraftPlanningRuntime.planCache();
         boolean explicitPreview = confirmedPreviewRequestId > 0L;
@@ -627,12 +634,29 @@ public final class CraftPlanningApplicationService {
                              @Nullable AsyncPurePlanningService.RoutedPlan routedPlan,
                              PlanningPreferences preferences, boolean inferMode) {
         PlanningPreferences selected = preferences == null ? PlanningPreferences.empty() : preferences;
+        if (SupplyDebugLog.enabled()) {
+            SupplyDebugLog.log("tryBuildPlan 进入 recipe={} repeat={} 强制配方={} 材质锁={} 路由计划={} 推导模式={}",
+                    recipeId, repeatCount, forcedRecipes.size(), materialLocks.size(),
+                    routedPlan != null, inferMode);
+        }
         try (MaterialSourceSelection.Scope ignored = selected.materialSources().enter()) {
+            // 持久化的材质偏好合并进本次规划的锁（会话锁优先）：否则重开界面后
+            // 规划层不再收窄，账单/树按标签自由供料显示旧变体，与详情的锁定材质不一致。
             tryBuildPlanWithSources(player, recipeId, forcedRecipes, dim, pos, repeatCount, baseItem,
                     clickedOutput, requestId, previewGeneration, precomputedPlan, precomputedSnapshot,
-                    asyncAttempted, reuseValidatedSnapshot, sink, storageReference, materialLocks,
+                    asyncAttempted, reuseValidatedSnapshot, sink, storageReference,
+                    withIngredientChoices(materialLocks, selected.ingredientChoices()),
                     routedPlan, selected, null, null, inferMode);
         }
+    }
+
+    /** 会话锁优先，持久化材质偏好作为缺省锁，保证材质切换跨界面重开仍然生效。 */
+    private static Map<String, ItemStack> withIngredientChoices(Map<String, ItemStack> locks,
+                                                                Map<String, ItemStack> ingredientChoices) {
+        if (ingredientChoices == null || ingredientChoices.isEmpty()) return locks;
+        Map<String, ItemStack> merged = new LinkedHashMap<>(ingredientChoices);
+        if (locks != null && !locks.isEmpty()) merged.putAll(locks);
+        return Map.copyOf(merged);
     }
 
     private static void tryBuildPlanWithSources(ServerPlayer player, ResourceLocation recipeId,
@@ -650,6 +674,12 @@ public final class CraftPlanningApplicationService {
                              @Nullable CompletedPurePreview completedPure, @Nullable PreparedRoot preparedRoot,
                              boolean inferMode) {
         long planStartNanos = System.nanoTime();
+        if (SupplyDebugLog.enabled()) {
+            SupplyDebugLog.log("tryBuildPlanWithSources 进入 recipe={} request={} 代际={} 预算计划={} 预算快照={} 已试异步={} 路由计划={} 备料={} 推导={}",
+                    recipeId, requestId, previewGeneration,
+                    precomputedPlan != null, precomputedSnapshot != null, asyncAttempted,
+                    routedPlan != null, preparedRoot != null, inferMode);
+        }
         PlanningPreferences safePreferences = preferences == null
                 ? PlanningPreferences.empty() : preferences;
         if (QuestSubmissionTargetIds
@@ -1957,6 +1987,8 @@ public final class CraftPlanningApplicationService {
         var parallelEstimates = new ParallelPlanEstimator.Request(player, itemAvailable);
         Map<Integer, PlanStep> nodeTemplates = new HashMap<>();
         for (var entry : templateIndices.entrySet()) nodeTemplates.put(entry.getKey(), steps.get(entry.getValue()));
+        Map<IngredientKey, Long> pureShortages = usedPurePlan && displayGraph == null
+                ? PurePlanGraphAdapter.previewShortages(precomputedPlan, available) : Map.of();
         PlanGraphView planGraphView = displayGraph != null
                 ? (reuseTypedEstimates && completedPure.view() != null ? completedPure.view()
                         : PlanGraphProjection.from(displayGraph, reuseTypedEstimates
@@ -1966,6 +1998,14 @@ public final class CraftPlanningApplicationService {
         if (missingGraphView != null) {
             for (var entry : traceCards.entrySet()) nodeTemplates.put(entry.getKey(), steps.get(entry.getValue()));
             planGraphView = planGraphView.withNodePresentations(nodeTemplates);
+            // 失败计划的缺料行标注「EMC 可补」：按报价与余额折算各缺料行可兑换的数量，
+            // 作为扩展来源覆盖边注入失败图（客户端 visitExtensionAllocations → tag_emc
+            // 徽标）。被「仅使用库存」等显式约束挡住的缺料不标注——规划器拒绝了这些
+            // 供料，显示可补会与缺料判定自相矛盾。
+            Set<IngredientKey> constrained = PurePlanGraphAdapter.explicitlyConstrainedShortages(
+                    precomputedPlan, safePreferences, forcedOverrides);
+            planGraphView = withEmcCoverageHint(planGraphView, pureShortages, constrained,
+                    planningSnapshot.extensionStock());
         }
         if (displayGraph != null) {
             planGraphView = CraftDisplayMaterials.attachMaterialRecipeOptions(
@@ -2034,8 +2074,7 @@ public final class CraftPlanningApplicationService {
         PlanMaterialSummary.Result materialBill = PlanMaterialSummary.summarize(
                 neededCounts, itemSource, itemAvailable, available, planTargetOutput,
                 steps, repeatCount, missingGraphView == null ? planGraphView : null, !missing.isEmpty(),
-                usedPurePlan && displayGraph == null
-                        ? PurePlanGraphAdapter.previewShortages(precomputedPlan, available) : Map.of());
+                pureShortages);
         Map<IngredientKey, PlanResponse.Availability> materials = directTerminalPlan
                 ? new LinkedHashMap<>(directMaterialView(directPreviewAllocation, available))
                 : new LinkedHashMap<>(materialBill.materials());
@@ -2251,6 +2290,55 @@ public final class CraftPlanningApplicationService {
 
     public static boolean requiresFreshPreview(@Nullable ModType terminalType, @Nullable PlanResponse plan) {
         return plan != null && !plan.canConfirmExecution() || requiresContextualPreview(terminalType, plan);
+    }
+
+    /**
+     * 失败计划的缺料行注入「EMC 可补」覆盖：按报价与余额折算各缺料行可兑换的数量，
+     * 覆盖边挂到失败图未解需求条目的真实消费端口（边解码要求 consumerNodeId 非负），
+     * 并等量缩减对应 unresolved 数量，保持「分配边 + 剩余缺口」的守恒语义
+     * （客户端 {@code visitExtensionAllocations} 读覆盖 → tag_emc 徽标；合成树里
+     * 覆盖部分显示为 EMC 供料叶子，剩余缺口仍是缺料叶子）。
+     * 被显式约束挡住的缺料不注入——规划器拒绝了这些供料，标注可补会与缺料判定矛盾。
+     */
+    private static PlanGraphView withEmcCoverageHint(PlanGraphView view,
+                                                     Map<IngredientKey, Long> shortages,
+                                                     Set<IngredientKey> constrained,
+                                                     @Nullable RegisteredMaterialSources.StockSnapshot sources) {
+        if (sources == null || sources.isEmpty() || shortages.isEmpty() || view.unresolved().isEmpty()) {
+            return view;
+        }
+        var budget = sources.budget();
+        List<PlanGraphView.EdgeView> coverage = new ArrayList<>();
+        List<PlanGraphView.UnresolvedView> remainingUnresolved = new ArrayList<>(view.unresolved().size());
+        for (PlanGraphView.UnresolvedView unresolved : view.unresolved()) {
+            IngredientKey key = IngredientKey.of(unresolved.display());
+            long gap = unresolved.quantity();
+            if (!shortages.containsKey(key) || constrained.contains(key)
+                    || gap <= 0L || unresolved.consumerNodeId() < 0) {
+                remainingUnresolved.add(unresolved);
+                continue;
+            }
+            ItemStack display = unresolved.display();
+            for (var share : budget.take(StackKey.of(display, true), gap)) {
+                if (share.count() <= 0L) continue;
+                long covered = Math.min(share.count(), gap);
+                coverage.add(new PlanGraphView.EdgeView(unresolved.consumerNodeId(),
+                        unresolved.consumerPortIndex(),
+                        new PlanGraphView.SourceView(true, -1, -1, share.source()), display, covered));
+                gap -= covered;
+                if (gap <= 0L) break;
+            }
+            if (gap > 0L) {
+                remainingUnresolved.add(new PlanGraphView.UnresolvedView(unresolved.consumerNodeId(),
+                        unresolved.consumerPortIndex(), unresolved.display(), gap));
+            }
+        }
+        if (coverage.isEmpty()) return view;
+        List<PlanGraphView.EdgeView> edges = new ArrayList<>(view.edges().size() + coverage.size());
+        edges.addAll(view.edges());
+        edges.addAll(coverage);
+        return new PlanGraphView(view.version(), view.nodes(), edges, view.roots(), remainingUnresolved,
+                view.topologicalOrder(), view.magicCosts(), view.recipeOptions());
     }
 
     public static PlanningSnapshot capturePreviewExtensionStock(ServerPlayer player, @Nullable CraftStorageEndpoint endpoint,

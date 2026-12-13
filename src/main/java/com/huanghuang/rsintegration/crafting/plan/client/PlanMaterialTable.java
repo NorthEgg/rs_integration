@@ -24,11 +24,13 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -43,10 +45,27 @@ public final class PlanMaterialTable {
     public enum Filter { ALL, MISSING, CRAFT, STOCK }
     private enum Kind { MISSING, CRAFT, STOCK }
 
-    private record Cell(Kind kind, IngredientKey key, ItemStack stack, @Nullable PlanTreeNode node,
-                        long needed, long available, long missing, long production, String machineLabel,
-                        boolean blocked, boolean missingChild, boolean hasAlt, boolean hasUpstreamAlt,
-                        int parallelWorkers, DemandRole role, boolean pendingRoot, boolean isRoot) {}
+    private record Cell(
+            Kind kind,
+            IngredientKey key,
+            ItemStack stack,
+            @Nullable PlanTreeNode node,
+            long needed,
+            long available,
+            long missing,
+            long production,
+            String machineLabel,
+            boolean blocked,
+            boolean missingChild,
+            boolean hasAlt,
+            boolean hasUpstreamAlt,
+            int parallelWorkers,
+            DemandRole role,
+            boolean pendingRoot,
+            boolean isRoot,
+            long external
+    ) {}
+
     private record CellHit(Rect bounds, Rect starBounds, Cell cell) {}
     private record RichPart(String text, int color, boolean bold) {}
 
@@ -96,43 +115,113 @@ public final class PlanMaterialTable {
     public void update(PlanResponse plan, @Nullable PlanTreeNode root) {
         incomplete = plan.outcome().incomplete();
         if (incomplete && filter == Filter.MISSING) filter = Filter.ALL;
-        Map<IngredientKey, PlanTreeNode> firstNode = new HashMap<>();
-        Map<IngredientKey, DemandRole> roles = new HashMap<>();
-        Set<IngredientKey> upstreamAlt = new HashSet<>();
+        Map<IngredientKey, PlanTreeNode> firstNodeByKey = new HashMap<>();
+        Map<Item, PlanTreeNode> nodeByItem = new HashMap<>();
+        Map<IngredientKey, DemandRole> roleByKey = new HashMap<>();
+        Set<IngredientKey> upstreamAltKeys = new HashSet<>();
         Map<Object, PlanTreeNode> craftSteps = new LinkedHashMap<>();
-        Set<PlanTreeNode> missingChild = new HashSet<>();
-        if (root != null) indexTree(root, null, firstNode, roles, upstreamAlt, craftSteps, missingChild);
+        Set<PlanTreeNode> missingChildNodes = new HashSet<>();
+        // 按 DFS 先序收集树节点，与 PlanTreeModel.findBestMatch 的遍历顺序同源：
+        // 材料行跳转（nodeFor）与点击定位（centerOnKey）回退时命中同一个节点。
+        List<PlanTreeNode> treeNodes = new ArrayList<>();
+        if (root != null) {
+            indexTree(root, null, firstNodeByKey, roleByKey, upstreamAltKeys, craftSteps, missingChildNodes);
+            collectPreorder(root, treeNodes);
+            for (PlanTreeNode node : treeNodes) {
+                nodeByItem.merge(node.key.item(), node,
+                        (left, right) -> left.step != null && !left.referenceOnly ? left : right);
+            }
+        }
 
         List<Cell> missing = new ArrayList<>(), craft = new ArrayList<>(), stock = new ArrayList<>();
         var gaps = PlanMaterialBill.draftGaps(plan);
+        // 外部材料来源（如 ProjectE EMC）的分配已计入 available；库存列只显示实物，
+        // 否则会把 EMC 兑换的数量重复显示成“库存”。分配按供料变体记账、账单按需求侧身份
+        // 记账，NBT/标签表示可能不同：精确键未命中且需求侧该物品只有唯一键时退化到按物品
+        // 聚合扣减；多键同物品无法安全归属，保持 0（宁可不扣也不能把别的键扣空）。
+        Map<IngredientKey, Long> externalByKey = new HashMap<>();
+        Map<Item, Long> externalByItem = new HashMap<>();
+        if (plan.graph() != null) {
+            plan.graph().visitExtensionAllocations((source, stack, count) -> {
+                externalByKey.merge(IngredientKey.of(stack), count, Long::sum);
+                externalByItem.merge(stack.getItem(), count, Long::sum);
+            });
+        }
+        Map<Item, Long> demandKeysPerItem = new HashMap<>();
+        plan.materials().keySet().forEach(key -> demandKeysPerItem.merge(key.item(), 1L, Long::sum));
 
         plan.materials().forEach((key, val) -> {
             long miss = incomplete ? gaps.getOrDefault(key, 0L) : val.missingCount();
             boolean isMiss = miss > 0;
-            long stockUse = stockToConsume(val);
-            if (!isMiss && stockUse == 0L) return;
-            Cell c = new Cell(isMiss ? Kind.MISSING : Kind.STOCK, key, key.stack(1), firstNode.get(key),
-                    isMiss ? val.needed() : stockUse, val.available(), miss, 0L, "", false, false, false,
-                    isMiss && upstreamAlt.contains(key), 0, roles.getOrDefault(key, DemandRole.CONSUMED), false, false);
-            (isMiss ? missing : stock).add(c);
+            // 「消耗」列显示该物品被计划消耗的完整数量（含 EMC 兑换份额）——来源由
+            // 右上角 EMC 徽标区分；「库存」列只统计实物（available 已含扩展来源分配，
+            // 先扣除再显示），否则会把 EMC 兑换的数量重复显示成“库存”。分配按供料
+            // 变体记账、账单按需求侧身份记账，NBT/标签表示可能不同：精确键未命中且
+            // 需求侧该物品只有唯一键时退化到按物品聚合扣减；多键同物品无法安全归属，
+            // 保持 0（宁可不扣也不能把别的键扣空）。
+            long exactExternal = externalByKey.getOrDefault(key, 0L);
+            long external = exactExternal > 0L ? exactExternal
+                    : externalByItem.getOrDefault(key.item(), 0L);
+            // 键不一致且同物品存在多个需求键时无法安全拆分归属：徽标标出物品级外部供给，
+            // 「库存」视为未知（宁可不扣也不能把别的键扣空）。
+            boolean ambiguous = exactExternal <= 0L && external > 0L
+                    && demandKeysPerItem.getOrDefault(key.item(), 0L) > 1L;
+            long physical = ambiguous ? -1L : Math.max(0L, val.available() - external);
+            // 「消耗现有库存」只收真正会消耗实物或外部供给的行；无实物也无外部的行
+            //（失败计划的变体重放残行等）属于缺料口径，混进来会表现为
+            // 「缺少材料：石头缺4」与「消耗石头1×4」并存。
+            if (!isMiss && external <= 0L && physical == 0L) return;
+            PlanTreeNode node = nodeFor(firstNodeByKey, nodeByItem, treeNodes, key);
+            DemandRole role = roleByKey.getOrDefault(key, DemandRole.CONSUMED);
+            Cell cell = new Cell(
+                    isMiss ? Kind.MISSING : Kind.STOCK,
+                    key, displayStackFor(node, key), node,
+                    val.needed(), physical, miss, 0L, "",
+                    false, false, false, isMiss && upstreamAltKeys.contains(key),
+                    0, role, false, false, external
+            );
+            if (isMiss) missing.add(cell);
+            else stock.add(cell);
         });
-        gaps.forEach((key, qty) -> {
-            if (!plan.materials().containsKey(key) && qty > 0) {
-                missing.add(new Cell(Kind.MISSING, key, key.stack(1), firstNode.get(key), 0L, -1L, qty, 0L, "",
-                        false, false, false, upstreamAlt.contains(key), 0, DemandRole.CONSUMED, false, false));
+
+        gaps.forEach((key, quantity) -> {
+            if (!plan.materials().containsKey(key) && quantity > 0) {
+                PlanTreeNode gapNode = nodeFor(firstNodeByKey, nodeByItem, treeNodes, key);
+                missing.add(new Cell(Kind.MISSING, key, displayStackFor(gapNode, key),
+                        gapNode,
+                        0L, -1L, quantity, 0L, "", false, false, false,
+                        upstreamAltKeys.contains(key), 0, DemandRole.CONSUMED, false, false,
+                        externalAmount(key, externalByKey, externalByItem, demandKeysPerItem)));
             }
         });
-        PlanMaterialBill.pendingRoots(plan).forEach((key, qty) -> {
-            if (qty > 0) stock.add(new Cell(Kind.STOCK, key, key.stack(1), firstNode.get(key), qty, -1L, 0L, 0L, "",
-                    false, false, false, false, 0, DemandRole.CONSUMED, true, false));
+
+        PlanMaterialBill.pendingRoots(plan).forEach((key, quantity) -> {
+            if (quantity > 0) {
+                PlanTreeNode pendingNode = nodeFor(firstNodeByKey, nodeByItem, treeNodes, key);
+                stock.add(new Cell(Kind.STOCK, key, displayStackFor(pendingNode, key),
+                        pendingNode,
+                        quantity, -1L, 0L, 0L, "", false, false, false, false,
+                        0, DemandRole.CONSUMED, true, false, 0L));
+            }
         });
-        for (PlanTreeNode sn : craftSteps.values()) {
-            var avail = plan.materials().get(sn.key);
-            craft.add(new Cell(Kind.CRAFT, sn.key, sn.displayStack, sn, sn.amount,
-                    avail != null ? avail.available() : sn.available, 0L,
-                    sn.productionAmount > 0 ? sn.productionAmount : sn.amount, resolveWorkstationLabel(sn),
-                    sn.prerequisiteBlocked, missingChild.contains(sn), sn.hasAlternatives(), false,
-                    sn.parallelPlan == null ? 0 : sn.parallelPlan.workerCount(), sn.demandRole, false, sn.depth == 0));
+
+        for (PlanTreeNode stepNode : craftSteps.values()) {
+            boolean blocked = stepNode.prerequisiteBlocked;
+            boolean hasMissChild = missingChildNodes.contains(stepNode);
+            boolean isRoot = stepNode.depth == 0;
+            String machine = resolveWorkstationLabel(stepNode);
+            int workers = stepNode.parallelPlan == null ? 0 : stepNode.parallelPlan.workerCount();
+            long prod = stepNode.productionAmount > 0 ? stepNode.productionAmount : stepNode.amount;
+            PlanResponse.Availability avail = plan.materials().get(stepNode.key);
+            long stockAvail = avail != null ? avail.available() : stepNode.available;
+            stockAvail = Math.max(0L, stockAvail
+                    - externalAmount(stepNode.key, externalByKey, externalByItem, demandKeysPerItem));
+            craft.add(new Cell(
+                    Kind.CRAFT, stepNode.key, stepNode.displayStack, stepNode,
+                    stepNode.amount, stockAvail, 0L, prod, machine,
+                    blocked, hasMissChild, stepNode.hasAlternatives(), false,
+                    workers, stepNode.demandRole, false, isRoot, 0L
+            ));
         }
         Comparator<Cell> byName = Comparator.comparing(c -> c.stack().getHoverName().getString());
         missing.sort(byName);
@@ -141,6 +230,65 @@ public final class PlanMaterialTable {
         stock.sort(byName);
         missingAll = List.copyOf(missing); craftAll = List.copyOf(craft); stockAll = List.copyOf(stock);
         filterDirty = true;
+    }
+
+    /**
+     * 材料账单按需求侧身份记录，树节点按实际供料变体记录；标签配料可能让两者键不相等，
+     * 精确键未命中时按物品、再按配料可接受性回退，避免点击材料行找不到任何步骤
+     * （表现为“点了没反应”）。{@code candidates} 为 DFS 先序，与
+     * {@link PlanTreeModel#findBestMatch} 的回退顺序一致，跳转目标稳定。
+     */
+    @Nullable
+    private static PlanTreeNode nodeFor(Map<IngredientKey, PlanTreeNode> byKey,
+                                        Map<Item, PlanTreeNode> byItem,
+                                        Collection<PlanTreeNode> candidates, IngredientKey key) {
+        PlanTreeNode node = byKey.get(key);
+        if (node != null) return node;
+        node = byItem.get(key.item());
+        if (node != null) return node;
+        ItemStack stack = key.stack(1);
+        for (PlanTreeNode candidate : candidates) {
+            if (candidate.ingredient == null) continue;
+            try {
+                if (candidate.ingredient.test(stack)) return candidate;
+            } catch (RuntimeException | LinkageError unavailable) {
+                // 动态谓词可能在客户端不可用；跳过即可，不影响其余节点。
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 账单行的显示堆：优先取定位到的树节点的锁定材质，其次节点实际供料变体
+     * （displayStack），都没有时回退需求侧身份。标签配料被材质锁切到某个变体后，
+     * 树节点/详情按供料变体展示；行显示若仍用需求代表堆（如高岭石），会与详情
+     * 显示不一致（服务端已在投影层统一，这里作为客户端兜底）。
+     */
+    private static ItemStack displayStackFor(@Nullable PlanTreeNode node, IngredientKey key) {
+        if (node != null) {
+            if (node.lockedMaterial != null && !node.lockedMaterial.isEmpty()) {
+                return node.lockedMaterial.copyWithCount(1);
+            }
+            if (node.displayStack != null && !node.displayStack.isEmpty()) {
+                return node.displayStack.copyWithCount(1);
+            }
+        }
+        return key.stack(1);
+    }
+
+    /** 该材料键由外部来源（EMC 等）供给的数量；键不一致时按需求侧唯一物品键回退。 */
+    private static long externalAmount(IngredientKey key, Map<IngredientKey, Long> byKey,
+                                       Map<Item, Long> byItem, Map<Item, Long> demandKeysPerItem) {
+        Long exact = byKey.get(key);
+        if (exact != null) return exact;
+        return demandKeysPerItem.getOrDefault(key.item(), 0L) == 1L
+                ? byItem.getOrDefault(key.item(), 0L) : 0L;
+    }
+
+    private static void collectPreorder(PlanTreeNode node, List<PlanTreeNode> out) {
+        if (node == null) return;
+        out.add(node);
+        for (PlanTreeNode child : node.children) collectPreorder(child, out);
     }
 
     private static boolean indexTree(PlanTreeNode node, @Nullable PlanTreeNode parent,
@@ -162,8 +310,6 @@ public final class PlanMaterialTable {
         if (unresolved || value.available() < value.needed()) return "unconfirmed_source";
         return "ready_source";
     }
-
-    static long stockToConsume(PlanResponse.Availability value) { return Math.max(0L, Math.min(value.needed(), value.available())); }
 
     public void search(String query) {
         String norm = query == null ? "" : query;
@@ -368,13 +514,30 @@ public final class PlanMaterialTable {
             g.drawString(font, "★", badgeRight - 9, line1Y, (sh ? Color.WARNING : Color.MUTED).value(), false);
             badgeRight -= 12;
         }
-        if (cell.isRoot()) badgeRight = drawMicroTag(g, text("tag_final"), Color.READY.value(), textX, line1Y, badgeRight);
-        String tag = cell.blocked() ? text("tag_unbound") : (cell.hasAlt() || cell.hasUpstreamAlt()) ? text("tag_alt")
-                : cell.parallelWorkers() > 1 ? cell.parallelWorkers() + "×"
-                : cell.role() == DemandRole.CATALYST ? text("tag_catalyst") : cell.role() == DemandRole.FUEL ? text("tag_fuel") : null;
-        int tagCol = cell.blocked() ? Color.ERROR.value() : (cell.hasAlt() || cell.hasUpstreamAlt() || cell.role() == DemandRole.FUEL)
-                ? Color.WARNING.value() : cell.parallelWorkers() > 1 ? Color.ACCENT.value() : Color.REFERENCE.value();
-        if (tag != null) badgeRight = drawMicroTag(g, tag, tagCol, textX, line1Y, badgeRight);
+
+        // 右上状态微标（最终产物与可换路样式一致，可同时并排展示）
+        if (cell.isRoot()) {
+            badgeRight = drawMicroTag(g, text("tag_final"), Color.READY.value(), textX, line1Y, badgeRight);
+        }
+        String microTag = null;
+        int microColor = Color.MUTED.value();
+        if (cell.blocked()) { microTag = text("tag_unbound"); microColor = Color.ERROR.value(); }
+        else if (cell.hasAlt() || cell.hasUpstreamAlt()) { microTag = text("tag_alt"); microColor = Color.WARNING.value(); }
+        else if (cell.parallelWorkers() > 1) { microTag = cell.parallelWorkers() + "×"; microColor = Color.ACCENT.value(); }
+        else if (cell.role() == DemandRole.CATALYST) { microTag = text("tag_catalyst"); microColor = Color.REFERENCE.value(); }
+        else if (cell.role() == DemandRole.FUEL) { microTag = text("tag_fuel"); microColor = Color.WARNING.value(); }
+        if (microTag != null) {
+            badgeRight = drawMicroTag(g, microTag, microColor, textX, line1Y, badgeRight);
+        }
+        // 外部供给（EMC 等）徽标：标明该行数量中由扩展材料来源兑换的份额，
+        // 避免「库存里完全没有却归入消耗现有库存」被误读成要消耗实物库存。
+        if (cell.external() > 0 && !cell.pendingRoot()
+                && (cell.kind() == Kind.MISSING || cell.kind() == Kind.STOCK)) {
+            badgeRight = drawMicroTag(g, text("tag_emc") + " "
+                            + PlanRenderEngine.formatCompact(cell.external()),
+                    Color.REFERENCE.value(), textX, line1Y, badgeRight);
+        }
+
         chrome.label(g, cell.stack().getHoverName().getString(), textX, line1Y, Math.max(10, badgeRight - textX), Color.TEXT);
 
         int line2W = Math.max(10, rightEdge - textX);
@@ -432,6 +595,10 @@ public final class PlanMaterialTable {
             lines.add(Component.translatable("rsi.plan.workspace.tt_pending_root", plainQty(cell.stack(), cell.needed())).withStyle(ChatFormatting.GRAY));
         } else {
             lines.add(Component.translatable("rsi.plan.workspace.tt_stock_use", plainQty(cell.stack(), cell.needed()), avail).withStyle(ChatFormatting.GREEN));
+        }
+        if (cell.external() > 0) {
+            lines.add(Component.translatable("rsi.plan.workspace.tt_external_supply",
+                    plainQty(cell.stack(), cell.external())).withStyle(ChatFormatting.LIGHT_PURPLE));
         }
         for (MaterialNote note : notes) {
             if (!note.note().isBlank()) lines.add(Component.literal(note.note()).withStyle(ChatFormatting.LIGHT_PURPLE));

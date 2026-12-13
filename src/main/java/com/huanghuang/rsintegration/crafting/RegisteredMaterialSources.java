@@ -2,6 +2,7 @@ package com.huanghuang.rsintegration.crafting;
 
 import com.huanghuang.rsintegration.crafting.model.StackKey;
 import com.huanghuang.rsintegration.core.RsiCore;
+import com.huanghuang.rsintegration.util.SupplyDebugLog;
 import com.huanghuang.rsintegration.api.ApiServiceRegistry;
 import com.huanghuang.rsintegration.api.RSICraftingMaterialSources;
 import com.huanghuang.rsintegration.api.RSICraftingMaterialSources.*;
@@ -81,6 +82,7 @@ public final class RegisteredMaterialSources {
         if (selection.inventory()) enabled.add(RSIPlanExtensions.Source.INVENTORY);
         if (selection.storageNetwork()) enabled.add(RSIPlanExtensions.Source.STORAGE_NETWORK);
         if (selection.backpacks()) enabled.add(RSIPlanExtensions.Source.BACKPACKS);
+        if (selection.projecteEmc()) enabled.add(RSIPlanExtensions.Source.PROJECTE_EMC);
         return enabled;
     }
 
@@ -104,6 +106,15 @@ public final class RegisteredMaterialSources {
             try {
                 Snapshot snapshot = entry.getValue().source().snapshot(context);
                 ResourceLocation id = entry.getKey();
+                if (SupplyDebugLog.enabled()) {
+                    StringBuilder offerDump = new StringBuilder();
+                    snapshot.offers().stream().limit(40).forEach(offer -> offerDump
+                            .append(StackKey.of(offer.target(), true)).append("(上限")
+                            .append(offer.limit()).append(",单价").append(offer.unitCost()).append(") "));
+                    SupplyDebugLog.logHeartbeat("来源快照:" + id + ":" + snapshot.offers().size(),
+                            "来源[{}] 快照: 余额={} 报价{}项: {}", id, snapshot.balances(),
+                            snapshot.offers().size(), offerDump);
+                }
                 Map<StackKey, Stock> unique = new LinkedHashMap<>();
                 for (Offer offer : snapshot.offers()) {
                     StackKey key = StackKey.of(offer.target(), true);
@@ -312,5 +323,16 @@ public final class RegisteredMaterialSources {
             if (stock.cost().signum() == 0) return;
             balances.merge(stock.pool(), stock.cost().multiply(BigInteger.valueOf(count)), BigInteger::add);
         }
+
+        /** 同一变体的多份报价取最低单价；没有报价时返回 -1。 */
+        public long unitCost(StackKey key) {
+            long cheapest = -1L;
+            for (Stock stock : snapshot.offers.getOrDefault(key, List.of())) {
+                long cost = stock.cost().min(LONG_MAX).longValue();
+                cheapest = cheapest < 0L ? cost : Math.min(cheapest, cost);
+            }
+            return cheapest;
+        }
+
     }
 }

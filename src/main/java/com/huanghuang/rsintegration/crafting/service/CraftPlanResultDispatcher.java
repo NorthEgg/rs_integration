@@ -1,6 +1,7 @@
 package com.huanghuang.rsintegration.crafting.service;
 
 import com.huanghuang.rsintegration.core.RsiCore;
+import com.huanghuang.rsintegration.util.SupplyDebugLog;
 import com.huanghuang.rsintegration.crafting.CraftChatNotifier;
 import com.huanghuang.rsintegration.crafting.plan.IntegrationDiagnostic;
 import com.huanghuang.rsintegration.crafting.plan.IntegrationDiagnosticCode;
@@ -86,6 +87,11 @@ public final class CraftPlanResultDispatcher {
     private static void logIncomplete(PlanResponse plan, long requestId, long previewGeneration) {
         if (plan.outcome() != PlanOutcome.MISSING_INPUTS
                 && !plan.outcome().incomplete()) return;
+        if (SupplyDebugLog.enabled()) {
+            // 缺失计划出现了无任何规划日志的静默路径：打印来源堆栈一次性定位生产者。
+            SupplyDebugLog.log("缺失计划来源追踪 recipe={} outcome={}", plan.recipeId(), plan.outcome(),
+                    new Exception("计划来源堆栈"));
+        }
         var graph = plan.graph();
         long missingRoots = graph == null ? 0 : graph.roots().stream()
                 .filter(root -> root.unresolvedQuantity() > 0).count();

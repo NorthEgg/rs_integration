@@ -3,6 +3,7 @@ import com.huanghuang.rsintegration.crafting.planning.model.CooperativePlanningE
 import com.huanghuang.rsintegration.crafting.planning.model.ImmutableRecipeGraph;
 import com.huanghuang.rsintegration.crafting.planning.model.PlanningThreadContext;
 
+import com.huanghuang.rsintegration.util.SupplyDebugLog;
 import com.huanghuang.rsintegration.core.RsiCore;
 import com.huanghuang.rsintegration.crafting.fluid.token.FluidTokenItem;
 import com.huanghuang.rsintegration.crafting.graph.CraftPlanGraph;
@@ -86,6 +87,10 @@ public final class AsyncPurePlanningService {
     /** 为持有独立检查会话的调用方求解，不占用玩家 GUI 的请求代际。 */
     public static PureRecipePlanner.Result solveFrozenRequest(PlanningSnapshot snapshot, int repeatCount,
             int maxSteps, int maxStates, int maxMemo, int timeoutMs) {
+        if (SupplyDebugLog.enabled()) {
+            SupplyDebugLog.log("solveFrozenRequest 进入 recipe={} repeat={} 图配方数={}",
+                    snapshot.recipeId(), repeatCount, snapshot.recipeGraph().recipesById().size());
+        }
         long deadline = deadlineAfterMillis(System.nanoTime(), timeoutMs);
         return PlanningLookupCache.run(() -> resolveRequestLocal(snapshot,
                 ImmutableRecipeGraphProjector.projectAvailability(snapshot.searchAvailability()),
@@ -145,6 +150,12 @@ public final class AsyncPurePlanningService {
         return PlanningLookupCache.run(() -> {
             PlanningThreadContext.throwIfCancelled();
             PlanningSession session = new PlanningSession(snapshot.requestGeneration(), timeoutMs);
+            if (SupplyDebugLog.enabled()) {
+                SupplyDebugLog.log("路由规划进入 recipe={} 旧路线={} 强制配方={} 扩展报价={} 依赖裁剪图配方数={}",
+                        snapshot.recipeId(), routing.previousRoute() != null,
+                        snapshot.forcedRecipes().size(), !snapshot.planningSourceStock().isEmpty(),
+                        snapshot.recipeGraph().recipesById().size());
+            }
             long started = session.startedNanos();
             long replayStarted = System.nanoTime();
             RoutedPlan replay = tryPreviousRoute(snapshot, routing, repeatCount, maxSteps,
@@ -197,6 +208,13 @@ public final class AsyncPurePlanningService {
         var target = routingGraph.recipesById().get(snapshot.recipeId());
         boolean transitions = target != null && target.hasInputTransitions();
         boolean canSearch = forcedRecipesProjected && target != null && !snapshot.mainThreadOnly();
+        if (!canSearch && SupplyDebugLog.enabled()) {
+            // 搜索被跳过时响应由依赖裁剪图上的检查结果拼出，必须留下原因，
+            // 否则表现为「无任何规划日志却直接缺料」。
+            SupplyDebugLog.log("跳过完整搜索 recipe={} 强制配方已投影={} 目标节点存在={} 主线程专用={} 强制配方={}",
+                    snapshot.recipeId(), forcedRecipesProjected, target != null,
+                    snapshot.mainThreadOnly(), snapshot.forcedRecipes());
+        }
         long searchStarted = System.nanoTime();
         PureRecipePlanner.Result plan = canSearch
                 ? computeInScope(snapshot, repeatCount, maxSteps, maxSearchStates,
@@ -265,8 +283,15 @@ public final class AsyncPurePlanningService {
                                      long projectionNanos, long inspectionNanos, long searchNanos,
                                      String reuse) {
         long elapsed = System.nanoTime() - started;
-        if (elapsed < 1_000_000_000L && !reuse.equals("reused")) return;
+        if (elapsed < 1_000_000_000L && !reuse.equals("reused") && !SupplyDebugLog.enabled()) return;
         PureRecipePlanner.Result plan = result.plan();
+        if (SupplyDebugLog.enabled()) {
+            SupplyDebugLog.log("路由结果 route={} 检查={} 未决需求={} 计划={} coverage={} 耗时{}ms",
+                    reuse, result.inspection().status(), result.inspection().unresolved(),
+                    plan == null ? "未执行" : plan.status(), result.coverage().status(),
+                    elapsed / 1_000_000L);
+        }
+        if (elapsed < 1_000_000_000L && !reuse.equals("reused")) return;
         LOGGER.info(
                 "[RSI-plan] Planning summary request={} recipe={} wallMs={} route={} replayMs={} projectionMs={} inspectionMs={} searchMs={} recipes={} routeRecipes={} coverage={} uncovered={} status={} states={} backtracks={} memoHits={} (wall includes cooperative waits)",
                 result.snapshot().requestGeneration(), result.snapshot().recipeId(), elapsed / 1_000_000L,
@@ -415,9 +440,10 @@ public final class AsyncPurePlanningService {
             selectedRecipes = new LinkedHashMap<>(forcedRecipes);
             selectedRecipes.put(PlanningPreferences.preferenceKey(target.output()), target.recipeId());
         }
+        List<IngredientRef> planningRoots =
+                SelfAmplifyingRecipePolicy.planningRoots(target, repeatCount, existingOutputCount);
         PureRecipePlanner.Result result = PureRecipePlanner.resolveWithSourceStock(
-                graph, stock, SelfAmplifyingRecipePolicy.planningRoots(target, repeatCount, existingOutputCount),
-                maxSteps, maxSearchStates, maxMemoizedFailures, deadlineNanos,
+                graph, stock, planningRoots, maxSteps, maxSearchStates, maxMemoizedFailures, deadlineNanos,
                 planningRootGuard(target), selectedRecipes, preferences, buildPartialPreview,
                 amplification ? withoutOutputQuote(sources, target.output()) : sources);
         if (amplification) result = result.withAdditionalOutputTarget();

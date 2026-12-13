@@ -56,6 +56,32 @@ public final class FrozenMaterialBudget {
         return key == null || count == 0L ? List.of() : budget.take(key, count);
     }
 
+    /**
+     * 变体单价；身份未命中时按物品 id 聚合同物品变体的最低价——配方图的 MaterialRef
+     * 与报价快照的 StackKey 在 NBT/标签表示上可能不同（与 {@link #offersItem} 同源问题），
+     * 按身份查会漏判并把已知价格的变体排到最后；完全没有报价时返回 -1。
+     */
+    long unitCost(MaterialRef material) {
+        StackKey key = identities.get(material);
+        if (key != null) return budget.unitCost(key);
+        long cheapest = -1L;
+        for (MaterialRef variant : byItem.getOrDefault(material.itemId(), List.of())) {
+            StackKey variantKey = identities.get(variant);
+            if (variantKey == null) continue;
+            long cost = budget.unitCost(variantKey);
+            if (cost >= 0L) cheapest = cheapest < 0L ? cost : Math.min(cheapest, cost);
+        }
+        return cheapest;
+    }
+
+    /**
+     * 该物品是否有扩展来源报价（按物品 id 查，不看 NBT/标签表示）。
+     * 配方图里的 MaterialRef 与报价快照的 StackKey 表示可能不同，按身份查会漏判。
+     */
+    boolean offersItem(ResourceLocation item) {
+        return byItem.containsKey(item);
+    }
+
     long count(MaterialRef material, long limit) {
         int mark = mark();
         try {

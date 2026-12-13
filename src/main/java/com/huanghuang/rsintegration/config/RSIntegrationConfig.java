@@ -234,6 +234,8 @@ public final class RSIntegrationConfig {
     public static ForgeConfigSpec.BooleanValue ENABLE_PMMO;
     public static ForgeConfigSpec.BooleanValue ENABLE_WISHING_FOUNTAIN;
     public static ForgeConfigSpec.BooleanValue ENABLE_QUARK;
+    public static ForgeConfigSpec.BooleanValue ENABLE_PROJECTE;
+    public static ForgeConfigSpec.BooleanValue PROJECTE_IGNORE_CONVERSION_RECIPES;
     public static ForgeConfigSpec.BooleanValue ENABLE_SRFIX;
     public static ForgeConfigSpec.ConfigValue<List<? extends String>> FTB_QUEST_CHECKMARK_BLACKLIST;
     public static ForgeConfigSpec.ConfigValue<List<? extends String>> LYCHEE_RECIPE_ALLOWLIST;
@@ -606,6 +608,18 @@ public final class RSIntegrationConfig {
                 .comment("启用夸克兼容",
                         "支持台阶转方块：消耗两个相同台阶合成对应方块；台阶与原方块的映射按当前配方动态重建。")
                 .define("enableQuark", true);
+        ENABLE_PROJECTE = c
+                .comment("启用 ProjectE 兼容",
+                        "把玩家已学习的转化知识注册为合成材料源：规划时按 EMC 价值折算可用数量，",
+                        "执行时扣减转化桌网络中的 EMC。是否使用该来源仍由计划的材料来源开关决定。")
+                .define("enableProjectE", true);
+        PROJECTE_IGNORE_CONVERSION_RECIPES = c
+                .comment("规划时忽略 ProjectE 的哲学石转换配方",
+                        "ProjectE 的 conversions 配方在多个燃料等级之间存在双向转换，",
+                        "递归规划会把它们当成可反复放大的回路并触发复杂度上限。",
+                        "开启后只保留 *_deconstruct 拆块配方，缺少的材料改由 EMC 材料来源兑换。",
+                        "仅在安装 ProjectE 时生效；修改后需要重新加载配方（/reload）才会重新建索引。")
+                .define("projecteIgnoreConversionRecipes", true);
         LYCHEE_RECIPE_ALLOWLIST = c
                 .comment("lychee虚拟配方白名单",
                         "填写配方 ID，只接受已内置适配的细雪、希腊火、矮人油和深层天境毒液类型；清空后关闭所有虚拟配方。")

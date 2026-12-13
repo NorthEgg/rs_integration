@@ -57,6 +57,8 @@ import com.huanghuang.rsintegration.crafting.ui.PlanWorkspaceLayout;
 import com.huanghuang.rsintegration.crafting.ui.PlanWorkspaceLayout.Rect;
 import com.huanghuang.rsintegration.crafting.ui.PlanningProgressOverlay;
 import com.huanghuang.rsintegration.crafting.ui.PlanningProgressTracker;
+import com.huanghuang.rsintegration.crafting.plan.PlanGraphView;
+import com.huanghuang.rsintegration.crafting.plan.RecipeChoice;
 import com.huanghuang.rsintegration.feature.ftbquests.QuestSubmissionRequestPacket;
 import com.huanghuang.rsintegration.feature.sidepanel.client.SidePanelJeiBridge;
 import com.huanghuang.rsintegration.network.machine.OpenBoundMachineGuiPacket;
@@ -129,6 +131,11 @@ public final class CraftingPlanScreen extends Screen {
     private final RequestHandler externalRequest;
     private final Runnable returnToParent;
 
+    private boolean budgetEscalation;
+    /** 任务收尾自动把中间产物余料卖回 ProjectE 换 EMC；有代价操作，缺省关闭。 */
+    private boolean autoSellLeftovers;
+    private int noRecipeCount;
+    private int directBuyCount;
     private final PlanPopovers popovers = new PlanPopovers(new PlanPopovers.Actions(
             this::applyRepeatCountOffset, this::toggleMaterialSource, this::cycleStorageNetworkFromStrip,
             this::onOpenMachine, (mode, idx) -> { machineSelectionMode = mode; selectedMachineIndex = idx; }));
@@ -187,6 +194,9 @@ public final class CraftingPlanScreen extends Screen {
         this.previewRefresh = new PlanPreviewRefresh(responseRequests, currentRepeat);
         this.outputDestination = hasStorageBackend()
                 ? CraftingPlanPreferences.loadOutputDestination(PLAN_PREFS_PATH) : OutputDestination.PLAYER_INVENTORY;
+        this.budgetEscalation = CraftingPlanPreferences.load(PLAN_PREFS_PATH).budgetEscalation();
+        this.autoSellLeftovers = CraftingPlanPreferences.loadAutoSellLeftovers(PLAN_PREFS_PATH);
+        refreshConstraintCounts();
         this.storageReference = plan.storageReference();
         this.storageNetworks = plan.storageNetworks();
         this.treeRenderer = new PlanTreeRenderer(Minecraft.getInstance().font);
@@ -291,7 +301,11 @@ public final class CraftingPlanScreen extends Screen {
         }
         commitPendingCandidateSwitch();
         pendingCandidateSwitch = null; pendingMaterialChoice = null;
-        loadStoredMaterialChoices(); rebuildTreeModel(false);
+        loadStoredMaterialChoices();
+        // 约束变更（挂/解除仅库存、直接兑换）都会触发重算，响应落地时同步
+        // 顶部条计数，按钮显隐不再等到关闭面板重开才更新。
+        refreshConstraintCounts();
+        rebuildTreeModel(false);
         this.clearWidgets(); this.init();
     }
 
@@ -654,9 +668,13 @@ public final class CraftingPlanScreen extends Screen {
     }
 
     private PlanningPreferences requestPreferences() {
-        var stored = pendingCandidateSwitch == null ? CraftingPlanPreferences.load(PLAN_PREFS_PATH) : pendingCandidateSwitch.preferences();
-        var prefs = (pendingMaterialChoice == null ? stored : pendingMaterialChoice.preview(stored)).toPlanningPreferences();
-        return new PlanningPreferences(prefs.recipeChoices(), prefs.ingredientChoices(), prefs.excludedRecipes(), materialSources);
+        CraftingPlanPreferences.Snapshot stored = pendingCandidateSwitch == null
+                ? CraftingPlanPreferences.load(PLAN_PREFS_PATH) : pendingCandidateSwitch.preferences();
+        PlanningPreferences preferences = (pendingMaterialChoice == null ? stored : pendingMaterialChoice.preview(stored))
+                .toPlanningPreferences();
+        return new PlanningPreferences(preferences.recipeChoices(), preferences.ingredientChoices(),
+                preferences.excludedRecipes(), materialSources, preferences.budgetEscalation(),
+                preferences.autoSellLeftovers());
     }
 
     private void openRecipeInJei(ResourceLocation id) {
@@ -965,16 +983,35 @@ public final class CraftingPlanScreen extends Screen {
                 this::toggleOutputDestination, this::cycleStorageNetworkFromStrip, storageNetworks.size() > 1,
                 externalRequest == null, summarizeSources(), popovers.isOpen(Kind.SOURCES), () -> togglePopover(Kind.SOURCES),
                 machMode + " " + ready + "/" + total, ready, total, popovers.isOpen(Kind.MACHINES),
-                canOpenExecutionMachine(), () -> togglePopover(Kind.MACHINES), this::onOpenMachine);
+                canOpenExecutionMachine(), () -> togglePopover(Kind.MACHINES), this::onOpenMachine,
+                budgetEscalation,
+                this::toggleBudgetEscalation,
+                noRecipeCount,
+                this::clearAllNoRecipeChoices,
+                directBuyCount,
+                this::clearAllDirectBuyChoices,
+                autoSellLeftovers,
+                this::toggleAutoSellLeftovers
+        );
+    }
+
+    private static boolean projecteSourceAvailable() {
+        return MaterialSourceSelection.projecteAvailable();
     }
 
     private String summarizeSources() {
-        int en = PlanPopovers.countEnabledSources(materialSources);
-        if (en == 0) return "0/3";
-        if (en == Source.values().length) return workspaceText("filter_all").getString() + " (" + en + "/3)";
+        boolean projecte = projecteSourceAvailable();
+        int total = projecte ? Source.values().length : Source.values().length - 1;
+        int enabled = PlanPopovers.countEnabledSources(materialSources, projecte);
+        if (enabled == 0) return "0/" + total;
+        if (enabled == total) {
+            return workspaceText("filter_all").getString() + " (" + enabled + "/" + total + ")";
+        }
         StringBuilder sb = new StringBuilder();
-        for (Source s : Source.values()) if (materialSources.includes(s)) {
-            if (!sb.isEmpty()) sb.append('+');
+        for (Source s : Source.values()) {
+            if (s == Source.PROJECTE_EMC && !projecte) continue;
+            if (!materialSources.includes(s)) continue;
+            if (!sb.isEmpty()) sb.append("+");
             sb.append(I18n.get("rsi.plan.sources." + s.name().toLowerCase(Locale.ROOT)));
         }
         return sb.toString();
@@ -1001,6 +1038,54 @@ public final class CraftingPlanScreen extends Screen {
         if (partialPreparation) selectOutputDestination(OutputDestination.RS_NETWORK);
         updateConfirmButton();
     }
+    private void toggleBudgetEscalation() {
+        budgetEscalation = !budgetEscalation;
+        if (!CraftingPlanPreferences.save(PLAN_PREFS_PATH, currentPrefsSnapshot())) {
+            RsiCore.LOGGER.warn("[RSI-Plan] 无法保存规划预算升级偏好");
+        }
+    }
+
+    private void toggleAutoSellLeftovers() {
+        autoSellLeftovers = !autoSellLeftovers;
+        if (!CraftingPlanPreferences.save(PLAN_PREFS_PATH, currentPrefsSnapshot())) {
+            RsiCore.LOGGER.warn("[RSI-Plan] 无法保存余料自动售出偏好");
+        }
+    }
+
+    /** 重新读取已保存的约束数量，驱动顶部条「清除全部」按钮的显隐与计数。 */
+    private void refreshConstraintCounts() {
+        noRecipeCount = CraftingPlanPreferences.countNoRecipeChoices(PLAN_PREFS_PATH);
+        directBuyCount = CraftingPlanPreferences.countDirectBuyChoices(PLAN_PREFS_PATH);
+    }
+
+    /** 一键清除全部「仅使用库存」约束并强制重算：误点的硬约束会逐级禁用 EMC 补料。 */
+    private void clearAllNoRecipeChoices() {
+        int removed = CraftingPlanPreferences.clearNoRecipeChoices(PLAN_PREFS_PATH);
+        if (removed <= 0) return;
+        noRecipeCount = 0;
+        showToast(Component.translatable("rsi.plan.no_recipe.cleared", removed), Color.ACCENT);
+        sendCraftPacket(ResourceLocation.tryParse(plan.recipeId()), true, exportForcedSelections(),
+                currentRepeat);
+    }
+
+    /** 一键清除全部「直接兑换」约束并强制重算：误点的约束会让物品跳过制作直接 EMC 兑换。 */
+    private void clearAllDirectBuyChoices() {
+        int removed = CraftingPlanPreferences.clearDirectBuyChoices(PLAN_PREFS_PATH);
+        if (removed <= 0) return;
+        directBuyCount = 0;
+        showToast(Component.translatable("rsi.plan.direct_buy.cleared", removed), Color.ACCENT);
+        sendCraftPacket(ResourceLocation.tryParse(plan.recipeId()), true, exportForcedSelections(),
+                currentRepeat);
+    }
+
+    private CraftingPlanPreferences.Snapshot currentPrefsSnapshot() {
+        CraftingPlanPreferences.Snapshot stored = CraftingPlanPreferences.load(PLAN_PREFS_PATH);
+        return new CraftingPlanPreferences.Snapshot(stored.outputDestination(), stored.recipeChoices(),
+                stored.ingredientChoices(), stored.excludedRecipes(), stored.materialSources(),
+                budgetEscalation, autoSellLeftovers);
+    }
+
+
     private void toggleOutputDestination() {
         if (!partialPreparation) selectOutputDestination(outputDestination == OutputDestination.RS_NETWORK ? OutputDestination.PLAYER_INVENTORY : OutputDestination.RS_NETWORK);
     }
@@ -1025,7 +1110,9 @@ public final class CraftingPlanScreen extends Screen {
     private void togglePopover(Kind k) { popovers.toggle(k, workspaceSearch, treeSearch, this::unfocusRepeatCountInput); }
     private PlanPopovers.View popoverView() {
         return new PlanPopovers.View(workspace, popovers.anchor(detailsPanel), materialSources, storageNetworks.size() > 1,
-                plan.machineCandidates(), machineSelectionMode, selectedMachineIndex, responseRequests.calculating(), canOpenExecutionMachine());
+                projecteSourceAvailable(),
+                plan.machineCandidates(), machineSelectionMode, selectedMachineIndex, responseRequests.calculating(),
+                canOpenExecutionMachine());
     }
     private boolean canOpenExecutionMachine() { return plan.executionMachineSupportsGui() && plan.executionDim() != null && !responseRequests.calculating(); }
 
@@ -1350,7 +1437,15 @@ public final class CraftingPlanScreen extends Screen {
         treeCameraInit = true;
     }
 
-    private void centerOnKey(IngredientKey key) { PlanTreeNode n = treeModel.findByKey(key); if (n != null) navigateToNode(n, false); }
+    private void centerOnKey(IngredientKey key) {
+        PlanTreeNode node = treeModel == null ? null : treeModel.findBestMatch(key);
+        if (node != null) navigateToNode(node);
+    }
+
+    /** 定位时展开祖先；不改变玩家选择的配方和材料。 */
+    private void navigateToNode(PlanTreeNode node) {
+        navigateToNode(node, false);
+    }
 
     private void navigateToNode(PlanTreeNode node, boolean magnify) {
         if (node == null) return;
@@ -1444,11 +1539,29 @@ public final class CraftingPlanScreen extends Screen {
     private void forgetRecipePreference(PlanTreeNode n) {
         if (n == null) return;
         ResourceLocation pk = PlanningPreferences.preferenceKey(n.key.stack(1));
-        pendingCandidateSwitch = new PendingCandidateSwitch(n.key, selectedPath.snapshotBranch(n.key), recipeCandidatePanel.draftPreferences());
+        // 材质锁定目标与节点供料变体可能不同（锁定材质缺料时树节点仍是旧变体）：
+        // 忘记偏好必须同时解除锁定材质物品上的配方/仅库存约束，
+        // 否则“恢复默认”清不到目标材质，玩家无法重新设置其材料来源。
+        ResourceLocation lockedKey = n.lockedMaterial == null || n.lockedMaterial.isEmpty()
+                ? null : PlanningPreferences.preferenceKey(n.lockedMaterial);
+        CraftingPlanPreferences.Snapshot draft = withoutRecipeChoice(
+                recipeCandidatePanel.draftPreferences(), lockedKey);
+        pendingCandidateSwitch = new PendingCandidateSwitch(n.key, selectedPath.snapshotBranch(n.key), draft);
         selectedPath.clearBranch(n.key);
         Map<String, String> forced = exportForcedSelections();
         if (pk != null) forced.remove(pk.toString());
+        if (lockedKey != null) forced.remove(lockedKey.toString());
         sendCraftPacket(ResourceLocation.tryParse(plan.recipeId()), true, forced, currentRepeat);
+    }
+
+    private static CraftingPlanPreferences.Snapshot withoutRecipeChoice(
+            CraftingPlanPreferences.Snapshot draft, @Nullable ResourceLocation key) {
+        if (key == null || !draft.recipeChoices().containsKey(key.toString())) return draft;
+        Map<String, RecipeChoice> choices = new LinkedHashMap<>(draft.recipeChoices());
+        choices.remove(key.toString());
+        return new CraftingPlanPreferences.Snapshot(draft.outputDestination(), Map.copyOf(choices),
+                draft.ingredientChoices(), draft.excludedRecipes(), draft.materialSources(),
+                draft.budgetEscalation(), draft.autoSellLeftovers());
     }
 
     private void reopenPendingCandidates(List<Component> fail) {
@@ -1456,6 +1569,9 @@ public final class CraftingPlanScreen extends Screen {
         previewFeedback = fail.stream().filter(m -> !m.getString().isBlank()).findFirst().orElse(workspaceText("recalculate_failed"));
         showToast(previewFeedback, Color.ERROR);
         pendingCandidateSwitch = null; pendingMaterialChoice = null;
+        // 非嵌入模式挂约束时偏好文件已即时落盘，失败回滚不还原文件，
+        // 顶部条计数也要同步，否则显隐停留在旧状态。
+        refreshConstraintCounts();
         if (detailsPanel != null) { detailsPanel.update(plan, executionPreview, treeModel.root, displayWarnings(plan)); detailsPanel.showPreviewFailure(fail); }
     }
 
@@ -1464,7 +1580,7 @@ public final class CraftingPlanScreen extends Screen {
         if (pendingCandidateSwitch == null) return;
         var st = CraftingPlanPreferences.load(PLAN_PREFS_PATH);
         var dr = pendingCandidateSwitch.preferences();
-        if (CraftingPlanPreferences.save(PLAN_PREFS_PATH, new CraftingPlanPreferences.Snapshot(st.outputDestination(), dr.recipeChoices(), st.ingredientChoices(), dr.excludedRecipes(), st.materialSources()))
+        if (CraftingPlanPreferences.save(PLAN_PREFS_PATH, new CraftingPlanPreferences.Snapshot(st.outputDestination(), dr.recipeChoices(), st.ingredientChoices(), dr.excludedRecipes(), st.materialSources(), st.budgetEscalation(), st.autoSellLeftovers()))
                 && !st.excludedRecipes().equals(dr.excludedRecipes())) ClientRecipeExclusions.invalidate();
     }
 

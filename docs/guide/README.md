@@ -11,7 +11,7 @@ For Minecraft 1.20.1 / Forge 47+. This guide covers features, supported machines
 ### Recursive crafting
 
 - Start from JEI or EMI and preview the graph, required steps, available/missing materials, alternatives, probability estimates, and repeat count before starting.
-- Choose player inventory, the selected storage network, and Sophisticated Backpacks independently under **Material sources** at the bottom of the plan; all are enabled by default. Choices are saved and govern planning, stock counts, and actual extraction.
+- Choose player inventory, the selected storage network, and Sophisticated Backpacks independently under **Material sources** at the bottom of the plan; all three are enabled by default. With ProjectE installed, a **ProjectE EMC** source appears and is enabled by default: physical inventory and network stock are consumed first, and only the shortfall is bought with transmutation EMC, with the required EMC total shown in the plan summary. Choices are saved and govern planning, stock counts, and actual extraction. Leftovers can also be sold back for EMC: an **Auto-sell** toggle (off by default) converts leftover intermediate products when a task finishes, and a **Sell for EMC** button on the leftovers tray sells on demand; unlearned items are learned before selling, while target outputs and byproducts are delivered normally.
 - Follows recipes through crafting tables, machines, trades, and inventory-only crafting using the selected sources. RS and BD networks are resolved separately; their balances are never added together.
 - Handles alternatives, probabilistic ingredients, multi-output recipes, byproducts, remainders, container transformations, and fluid-container recipes. Input buffering and batch conversion reduce repeated dispatch for supported machines.
 - DAG execution, reservations, machine/capture leases, input buffers, and output accounting keep materials conserved across recursion, cancellation, unloaded machines, disconnects, and failures.
@@ -113,7 +113,7 @@ Batch splitting, machine input buffering, and multi-machine parallelism remain s
 
 ## Controls
 
-All keys can be changed in Minecraft Controls.
+All keys can be changed in Minecraft Controls. The key group is always registered, even without RS/BD; bindings that drive RS terminals, the unified grid, or the RS side panel only work when that mod is installed.
 
 | Key | Action |
 |---|---|
@@ -189,6 +189,7 @@ Integrations are optional and discovered at runtime. JEI/EMI use the target mod'
 | Lychee | Virtual item-inside/soaking and block-interaction recipes; block interactions can run through a bound Mechanical Press |
 | Farming for Blockheads | Market exchanges that can also be used as crafting steps |
 | Project MMO | Salvage recipes |
+| ProjectE | The `ProjectE EMC` source is enabled by default when the mod is installed: existing items are used first and intermediates are crafted recursively; only the shortfall that crafting cannot cover is bought with transmutation EMC from learned items, and the plan shows the EMC total. Material rows supplied (partly or fully) by EMC carry an `EMC <n>` badge with a hover note, so they are not mistaken for physical stock. Intermediates with an EMC value that are produced during crafting are learned automatically. Leftovers can be sold back for EMC: an **Auto-sell** toggle (off by default) converts leftover intermediate products at the end of a task, and a **Sell for EMC** button on the leftovers tray sells matching items from the player inventory and storage on demand; unlearned items are learned before selling. Philosopher's Stone conversion recipes are ignored during planning (block `*_deconstruct` recipes are kept) and can be re-enabled with `projecteIgnoreConversionRecipes` |
 | Crabber's Delight | Crab Trap processing |
 | Tetra | Remote workbench GUI, material filtering, Ctrl-hover result preview, and configurable JEI material sorting |
 | Miner's Delight | Copper Pot recipes with container-aware batching |

@@ -130,7 +130,7 @@ class CraftingPlanConsolidatedTest1 {
         private final PlanPopovers popovers = new PlanPopovers(actions);
         private final Rect anchor = new Rect(710, 100, 200, 20);
         private final PlanWorkspaceLayout layout = PlanWorkspaceLayout.create(960, 540, true, 240);
-        private PlanPopovers.View view(List<MachineCandidateView> c) { return new PlanPopovers.View(layout, anchor, MaterialSourceSelection.ALL, false, c, MachineSelectionMode.AUTO, -1, false, false); }
+        private PlanPopovers.View view(List<MachineCandidateView> c) { return new PlanPopovers.View(layout, anchor, MaterialSourceSelection.ALL, false, false, c, MachineSelectionMode.AUTO, -1, false, false); }
 
         @Test void escapeClosesThePopoverAfterOpeningReleasesCompetingFocus() {
             var search = mock(EditBox.class); var ts = mock(PlanTreeSearchPanel.class); var unfocus = mock(Runnable.class);

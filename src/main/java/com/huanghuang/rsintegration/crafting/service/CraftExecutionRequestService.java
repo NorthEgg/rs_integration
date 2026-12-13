@@ -1,5 +1,7 @@
 package com.huanghuang.rsintegration.crafting.service;
 import com.huanghuang.rsintegration.crafting.batch.CraftExecutionPolicy;
+import com.huanghuang.rsintegration.crafting.CraftLeftoverHooks;
+import com.huanghuang.rsintegration.crafting.CraftLeftoverSellbackQueue;
 import com.huanghuang.rsintegration.crafting.batch.ModPlanningHooks;
 import com.huanghuang.rsintegration.crafting.batch.VanillaSmithingSupport;
 
@@ -127,7 +129,8 @@ public final class CraftExecutionRequestService {
             OutputDestination outputDestination, MachineSelectionMode machineSelectionMode,
             @Nullable CraftStorageEndpoint storageEndpoint,
             PlanCache.Entry cached, Map<String, ItemStack> materialLocks, long confirmedPreviewRequestId,
-            @Nullable Runnable refreshQuote, @Nullable DynamicTargetRecipeProvider.Target dynamicTarget) {
+            @Nullable Runnable refreshQuote, @Nullable DynamicTargetRecipeProvider.Target dynamicTarget,
+            boolean autoSellLeftovers) {
         ModType terminalType = ModType.findById(cached.plan().executionModTypeId());
         if (terminalType == null) terminalType = CraftPlanningApplicationService.modTypeForCachedExecution(recipe);
         if (cached.resolvedGraph() == null) {
@@ -175,12 +178,24 @@ public final class CraftExecutionRequestService {
                 CraftChatNotifier.sendError(player, "rsi.generic.error.multiblock_auto_craft_disabled");
                 return true;
             }
+            // 自动售出关闭且有余料买断监听器时，登记本单预计余产物：
+            // 任务完成的聊天消息会附「卖回余料」可点击入口（计划窗口执行后即关闭）。
+            if (!autoSellLeftovers && CraftLeftoverHooks.hasListeners()
+                    && !cached.plan().leftovers().isEmpty()) {
+                List<ItemStack> pending = new ArrayList<>();
+                cached.plan().leftovers().forEach((key, count) -> {
+                    if (count <= 0L || pending.size() >= ProjecteSellbackPacket.MAX_ENTRIES) return;
+                    pending.add(key.stack((int) Math.min(count, Integer.MAX_VALUE)));
+                });
+                CraftLeftoverSellbackQueue.offer(player.getUUID(), confirmedPreviewRequestId, pending);
+            }
             CraftExecutionService.launchGraph(player, storageEndpoint, completeGraph,
                     recipeId, null, targetOutput, outputDestination,
                     machineSelectionMode, dim, pos, forcedRecipes, materialLocks,
                     confirmedPreviewRequestId, chain -> {
                         chain.useInitialSourceQuote(cached.snapshot().extensionStock());
                         chain.onInitialQuoteChanged(refreshQuote);
+                        chain.setAutoSellLeftovers(autoSellLeftovers);
                     });
             return true;
         } catch (IllegalArgumentException | ArithmeticException exception) {
@@ -510,7 +525,8 @@ public final class CraftExecutionRequestService {
 
         var cachedPreview = CraftPlanningApplicationService.findValidatedExecutionPlan(
                 player, recipeId, forcedRecipes, repeatCount, targetOutput, modType,
-                dim, pos, executionStorageReference, materialLocks, confirmedPreviewRequestId, inferMode);
+                dim, pos, executionStorageReference, materialLocks, confirmedPreviewRequestId, inferMode,
+                safePreferences);
         if (cachedPreview.rejected()) {
             CraftChatNotifier.sendError(player, Component.translatable(cachedPreview.rejectionKey()));
             if (refreshQuote != null && RegisteredMaterialSources.QUOTE_CHANGED.equals(cachedPreview.rejectionKey())) {
@@ -522,7 +538,8 @@ public final class CraftExecutionRequestService {
                 && tryExecuteCachedCraftingPlan(player, recipe, recipeId, forcedRecipes,
                 dim, pos, repeatCount, inferMode, baseItem, targetOutput,
                 outputDestination, machineSelectionMode, storageEndpoint,
-                cachedPreview.entry(), materialLocks, confirmedPreviewRequestId, refreshQuote, dynamicTarget)) {
+                cachedPreview.entry(), materialLocks, confirmedPreviewRequestId, refreshQuote, dynamicTarget,
+                safePreferences.autoSellLeftovers())) {
             return;
         }
 

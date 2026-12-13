@@ -9,6 +9,7 @@ import com.huanghuang.rsintegration.crafting.planning.ImmutableRecipeGraphProjec
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
 
 import java.util.ArrayList;
@@ -66,11 +67,16 @@ public final class LockedRecipeProjection {
         var declared = recipe == null ? null : CraftIngredientPlanMath.extractSingleOperationRecursiveIngredientSpecs(recipe);
         if (declared == null) throw new UnsupportedInput();
         Map<Integer, IngredientRef> ports = new HashMap<>();
+        List<Ingredient> ingredients = new ArrayList<>(declared.size());
+        for (var spec : declared) ingredients.add(spec == null ? null : spec.ingredient());
+        // 与规划入口一致：先按指纹命中，整条配方都未命中时按值唯一回退。
+        List<Ingredient> narrowedIngredients = MaterialLocks.narrowIngredients(id, ingredients, locks);
         int port = 0;
-        for (var spec : declared) {
+        for (int i = 0; i < declared.size(); i++) {
+            var spec = declared.get(i);
             if (spec.isEmpty()) continue;
-            var locked = MaterialLocks.narrow(id, spec.ingredient(), locks);
-            if (locked != spec.ingredient()) {
+            var locked = narrowedIngredients.get(i);
+            if (locked != null && locked != spec.ingredient()) {
                 var predicate = ImmutableRecipeGraphProjector.projectMaterialPredicate(locked);
                 if (predicate == null) throw new UnsupportedInput();
                 ports.put(port, predicate);

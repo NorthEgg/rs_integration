@@ -57,6 +57,19 @@ public final class DeepPlanningFixture {
         return new RegisteredMaterialSources.StockSnapshot(Map.of(pool, BigInteger.valueOf(balance)), offers);
     }
 
+    /** 每个物品单独定价的共享余额报价，用于复现额度紧张时同一标签变体的选择。 */
+    public static RegisteredMaterialSources.StockSnapshot pricedOffers(ResourceLocation source, long balance,
+                                                                       Map<Item, Long> prices) {
+        var pool = new RegisteredMaterialSources.Pool(source, source);
+        Map<StackKey, List<RegisteredMaterialSources.Stock>> offers = new LinkedHashMap<>();
+        prices.forEach((item, price) -> {
+            var key = new StackKey(item, null);
+            offers.put(key, List.of(new RegisteredMaterialSources.Stock(source, key, pool,
+                    BigInteger.valueOf(price), Long.MAX_VALUE)));
+        });
+        return new RegisteredMaterialSources.StockSnapshot(Map.of(pool, BigInteger.valueOf(balance)), offers);
+    }
+
     public static void initializeMod() {
         var context = mock(FMLJavaModLoadingContext.class);
         when(context.getModEventBus()).thenReturn(mock(IEventBus.class));

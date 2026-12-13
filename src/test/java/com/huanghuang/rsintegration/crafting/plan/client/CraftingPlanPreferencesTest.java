@@ -33,7 +33,7 @@ class CraftingPlanPreferencesTest extends BootstrapTest {
         assertEquals(MaterialSourceSelection.ALL, CraftingPlanPreferences.load(file).materialSources());
         Files.writeString(file, "{\"outputDestination\":\"PLAYER_INVENTORY\"}");
         assertEquals(MaterialSourceSelection.ALL, CraftingPlanPreferences.load(file).materialSources());
-        for (int mask = 0; mask < 8; mask++) {
+        for (int mask = 0; mask < 16; mask++) {
             MaterialSourceSelection sources = MaterialSourceSelection.fromMask(mask);
             assertTrue(CraftingPlanPreferences.saveMaterialSources(file, sources));
             assertTrue(CraftingPlanPreferences.saveOutputDestination(file, OutputDestination.RS_NETWORK));
@@ -52,6 +52,22 @@ class CraftingPlanPreferencesTest extends BootstrapTest {
         assertEquals(OutputDestination.RS_NETWORK,
                 CraftingPlanPreferences.loadOutputDestination(
                         directory.resolve("missing.json")));
+    }
+
+    @Test
+    void autoSellLeftoversDefaultToOffAndSurviveRoundTrip() throws Exception {
+        Path file = directory.resolve("autosell.json");
+        // 有代价操作缺省关闭：老偏好文件没有该字段时不得开启。
+        assertFalse(CraftingPlanPreferences.loadAutoSellLeftovers(file));
+        Files.writeString(file, "{\"outputDestination\":\"PLAYER_INVENTORY\"}");
+        assertFalse(CraftingPlanPreferences.loadAutoSellLeftovers(file));
+        assertTrue(CraftingPlanPreferences.saveAutoSellLeftovers(file, true));
+        assertTrue(CraftingPlanPreferences.loadAutoSellLeftovers(file));
+        // 翻转开关不得破坏其余偏好字段。
+        assertEquals(OutputDestination.PLAYER_INVENTORY,
+                CraftingPlanPreferences.load(file).outputDestination());
+        assertTrue(CraftingPlanPreferences.saveAutoSellLeftovers(file, false));
+        assertFalse(CraftingPlanPreferences.loadAutoSellLeftovers(file));
     }
 
     @Test
@@ -101,6 +117,31 @@ class CraftingPlanPreferencesTest extends BootstrapTest {
 
         assertTrue(CraftingPlanPreferences.saveRecipeChoice(file, key, (RecipeChoice) null));
         assertFalse(CraftingPlanPreferences.load(file).recipeChoices().containsKey(key));
+    }
+
+    @Test
+    void directBuyChoicesAreCountedAndClearedIndependentlyOfNoRecipe() {
+        Path file = directory.resolve("crafting_plan.json");
+        assertTrue(CraftingPlanPreferences.save(file,
+                new CraftingPlanPreferences.Snapshot(OutputDestination.RS_NETWORK,
+                        Map.of("minecraft:glowstone_dust", RecipeChoice.DirectBuy.INSTANCE,
+                                "minecraft:coal", RecipeChoice.NoRecipe.INSTANCE),
+                        Map.of(), Set.of())));
+
+        assertEquals(1, CraftingPlanPreferences.countDirectBuyChoices(file));
+        assertEquals(1, CraftingPlanPreferences.countNoRecipeChoices(file));
+
+        // 清除「直接兑换」只移除该哨兵，不动「仅使用库存」约束。
+        assertEquals(1, CraftingPlanPreferences.clearDirectBuyChoices(file));
+        CraftingPlanPreferences.Snapshot loaded = CraftingPlanPreferences.load(file);
+        assertEquals(RecipeChoice.NoRecipe.INSTANCE,
+                loaded.recipeChoices().get("minecraft:coal"));
+        assertFalse(loaded.recipeChoices().containsKey("minecraft:glowstone_dust"));
+        assertEquals(0, CraftingPlanPreferences.countDirectBuyChoices(file));
+        assertEquals(0, CraftingPlanPreferences.clearDirectBuyChoices(file));
+
+        assertEquals(1, CraftingPlanPreferences.clearNoRecipeChoices(file));
+        assertTrue(CraftingPlanPreferences.load(file).recipeChoices().isEmpty());
     }
 
     @Test

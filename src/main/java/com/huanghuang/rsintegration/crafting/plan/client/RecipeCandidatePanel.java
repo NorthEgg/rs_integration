@@ -27,6 +27,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
+import net.minecraftforge.registries.ForgeRegistries;
 import org.lwjgl.glfw.GLFW;
 
 import javax.annotation.Nullable;
@@ -76,12 +77,12 @@ public final class RecipeCandidatePanel {
     private Set<String> boundMachines = Set.of();
     private int rowsTop, cardViewportTop, cardViewportBottom, preferredWidth;
     private int lastMouseX = Integer.MIN_VALUE, lastMouseY = Integer.MIN_VALUE;
-    private boolean keyboardNavigation, noRecipeSelected, suppressSearchResponder;
+    private boolean keyboardNavigation, noRecipeSelected, directBuySelected, directBuyInactive, suppressSearchResponder;
     private String preferenceKey, defaultRecipeId;
     @Nullable private String lastOrderKey;
     @Nullable private ResourceLocation pendingRecipeId;
     private Set<String> excludedRecipes = Set.of();
-    private UiRect noRecipeRect = UiRect.EMPTY, forgetRect = UiRect.EMPTY, bookmarkAllRect = UiRect.EMPTY;
+    private UiRect noRecipeRect = UiRect.EMPTY, directBuyRect = UiRect.EMPTY, forgetRect = UiRect.EMPTY, bookmarkAllRect = UiRect.EMPTY;
     private UiRect nodeTabRect = UiRect.EMPTY, diagTabRect = UiRect.EMPTY;
     private Tab activeTab = Tab.NODE;
     private List<MissingMaterialBookmarkList.TextEntry> planMissing = List.of();
@@ -137,13 +138,22 @@ public final class RecipeCandidatePanel {
         if (node == null) return;
         this.node = node;
         this.boundMachines = Set.copyOf(machines);
-        ResourceLocation pref = PlanningPreferences.preferenceKey(node.key.stack(1));
-        this.preferenceKey = pref == null ? null : pref.toString();
-        var prefs = CraftingPlanPreferences.load(preferencesPath);
-        RecipeChoice defChoice = preferenceKey == null ? null : prefs.recipeChoices().get(preferenceKey);
-        this.defaultRecipeId = defChoice == null ? null : defChoice.serialize();
-        this.noRecipeSelected = defChoice == RecipeChoice.NoRecipe.INSTANCE;
-        this.excludedRecipes = new LinkedHashSet<>(prefs.excludedRecipes());
+        ResourceLocation preference = PlanningPreferences.preferenceKey(node.key.stack(1));
+        this.preferenceKey = preference == null ? null : preference.toString();
+        CraftingPlanPreferences.Snapshot preferences =
+                CraftingPlanPreferences.load(preferencesPath);
+        // 读取口径与规划器 choiceFor 对齐：配料槽任一变体键上的哨兵策略都会被
+        // hasExplicitRecipeChoice 命中，卡片必须显示真实生效的选择（历史误点的
+        // 「仅库存」可能挂在需求侧本体键上，而节点键是显示变体）。
+        RecipeChoice defaultChoice = effectiveChoice(preferences, preferenceKey);
+        this.defaultRecipeId = defaultChoice == null ? null : defaultChoice.serialize();
+        this.noRecipeSelected = defaultChoice == RecipeChoice.NoRecipe.INSTANCE;
+        this.directBuySelected = defaultChoice == RecipeChoice.DirectBuy.INSTANCE;
+        // 直接兑换仅在物品确有报价时生效（无报价回退制作）。当前计划里该物品仍被
+        // 制作（节点带步骤）说明约束未生效：保持选中态（偏好已保存，报价出现后自动
+        // 生效），由 directBuyInactive 驱动灰色提示，不做无提示的状态回切。
+        this.directBuyInactive = directBuySelected && node.step != null;
+        this.excludedRecipes = new LinkedHashSet<>(preferences.excludedRecipes());
         String orderKey = preferenceKey != null ? preferenceKey : node.key.toString();
         boolean sameKey = orderKey.equals(lastOrderKey);
         int preservedScroll = sameKey ? cardScroller.offset() : 0;
@@ -169,7 +179,11 @@ public final class RecipeCandidatePanel {
         }
         if (!RecipeCandidateRules.canChooseStockOnly(node.depth, candidates.size())) {
             noRecipeSelected = false;
-            if (RecipeChoice.NoRecipe.INSTANCE.serialize().equals(defaultRecipeId)) defaultRecipeId = null;
+            directBuySelected = false;
+            if (RecipeChoice.NoRecipe.INSTANCE.serialize().equals(defaultRecipeId)
+                    || RecipeChoice.DirectBuy.INSTANCE.serialize().equals(defaultRecipeId)) {
+                defaultRecipeId = null;
+            }
         }
         if (loadPreviews && node.step != null) {
             widest = Math.max(widest, constrainPreviewBounds(preview.previewBounds(node.step.recipeId())).width());
@@ -217,12 +231,12 @@ public final class RecipeCandidatePanel {
     public void close() {
         node = null; model = null; bounds = null; pendingRecipeId = null;
         search.visible = search.active = false; search.setFocused(false);
-        preferenceKey = null; defaultRecipeId = null; noRecipeSelected = false; excludedRecipes = Set.of();
+        preferenceKey = null; defaultRecipeId = null; noRecipeSelected = false; directBuySelected = false; excludedRecipes = Set.of();
         cardScroller.reset(); cardScroller.setMaxOffset(0);
         diagScroller.reset(); diagScroller.setMaxOffset(0);
         preferredWidth = 0; planMissing = List.of(); planWarnings = List.of();
         cardHits.clear(); previewSizeCache.clear(); activeTab = Tab.NODE;
-        noRecipeRect = UiRect.EMPTY; forgetRect = UiRect.EMPTY; bookmarkAllRect = UiRect.EMPTY;
+        noRecipeRect = UiRect.EMPTY; directBuyRect = UiRect.EMPTY; forgetRect = UiRect.EMPTY; bookmarkAllRect = UiRect.EMPTY;
     }
 
     public void layout(int screenW, int screenH, int contentTop, int contentBottom) {
@@ -237,7 +251,7 @@ public final class RecipeCandidatePanel {
         embedded = true;
         bounds = new Bounds(x, y, Math.max(1, width), Math.max(1, height), 30, 1);
         layoutContents();
-        noRecipeRect = UiRect.EMPTY; forgetRect = UiRect.EMPTY;
+        noRecipeRect = UiRect.EMPTY; directBuyRect = UiRect.EMPTY; forgetRect = UiRect.EMPTY;
         rowsTop = cardViewportTop = y + 24;
         cardViewportBottom = y + bounds.height() - 2;
         search.setPosition(x + 12, PlanUiDraw.textCenterY(font, y + 2, 18));
@@ -247,7 +261,9 @@ public final class RecipeCandidatePanel {
     private void layoutContents() {
         int x = bounds.x(), y = bounds.y(), w = bounds.width();
         noRecipeRect = new UiRect(x + 5, y + RecipeCandidatePickerModel.HEADER_HEIGHT, w - 14, 24);
-        rowsTop = cardViewportTop = noRecipeRect.bottom() + 5;
+        // 「直接兑换」卡片与「仅使用库存」卡片并排成第二行，行高一致。
+        directBuyRect = new UiRect(x + 5, noRecipeRect.bottom() + 4, w - 14, 24);
+        rowsTop = cardViewportTop = directBuyRect.bottom() + 5;
         cardViewportBottom = y + bounds.height() - RecipeCandidatePickerModel.FOOTER_HEIGHT;
         search.setPosition(x + 10, y + 26);
         search.setWidth(Math.max(1, w - 20));
@@ -264,15 +280,17 @@ public final class RecipeCandidatePanel {
     int totalCandidates() { return model == null ? 0 : model.total(); }
     void clearSearch() { setSearchValueSilently(""); if (model != null) model.search(""); cardScroller.reset(); }
     boolean stockOnlySelected() { return noRecipeSelected; }
-    boolean canForgetPreference() { return defaultRecipeId != null || noRecipeSelected; }
+    boolean canForgetPreference() { return defaultRecipeId != null || noRecipeSelected || directBuySelected; }
     void forgetCurrentPreference() { if (canForgetPreference()) forgetPreference(); }
     boolean scrolledToTop() { return cardScroller.offset() == 0; }
     int cardScroll() { return cardScroller.offset(); }
-    void resumeCrafting() { if (noRecipeSelected) selectNoRecipe(); }
+    void resumeCrafting() { if (noRecipeSelected) selectNoRecipe(); else if (directBuySelected) selectDirectBuy(); }
+    boolean directBuySelected() { return directBuySelected; }
+    boolean directBuyInactive() { return directBuyInactive; }
 
     @Nullable ResourceLocation displayedActiveRecipeId() {
         if (pendingRecipeId != null) return pendingRecipeId;
-        if (noRecipeSelected || node == null) return null;
+        if (noRecipeSelected || directBuySelected || node == null) return null;
         if (node.step != null) return node.step.recipeId();
         return defaultRecipeId == null ? null : ResourceLocation.tryParse(defaultRecipeId);
     }
@@ -280,12 +298,58 @@ public final class RecipeCandidatePanel {
     CraftingPlanPreferences.Snapshot draftPreferences() {
         var stored = CraftingPlanPreferences.load(preferencesPath);
         Map<String, RecipeChoice> choices = new LinkedHashMap<>(stored.recipeChoices());
-        if (preferenceKey != null) {
-            RecipeChoice c = RecipeChoice.parse(defaultRecipeId);
-            if (c == null) choices.remove(preferenceKey); else choices.put(preferenceKey, c);
+        RecipeChoice choice = RecipeChoice.parse(defaultRecipeId);
+        if (choice instanceof RecipeChoice.Normal) {
+            // 具体配方偏好只属于当前节点键，不外溢到同槽位其他变体。
+            if (preferenceKey != null) choices.put(preferenceKey, choice);
+        } else {
+            for (String key : slotChoiceKeys()) {
+                if (choice == null) choices.remove(key);
+                else choices.put(key, choice);
+            }
         }
         return new CraftingPlanPreferences.Snapshot(stored.outputDestination(), choices,
-                stored.ingredientChoices(), excludedRecipes, stored.materialSources());
+                stored.ingredientChoices(), excludedRecipes, stored.materialSources(),
+                stored.budgetEscalation(), stored.autoSellLeftovers());
+    }
+
+    /**
+     * 配料槽级偏好键：节点键 + 同槽位全部变体的物品键。
+     *
+     * <p>「仅使用库存」/「直接兑换」是配料槽级语义——规划器 {@code hasExplicitRecipeChoice}
+     * 对槽位任一变体挂硬约束即整槽被拒。失败预览树的族槽位节点可能以某个变体
+     * （如 goety:highrock）为键，只写节点键会留下「需求侧本体（minecraft:stone）上的
+     * 历史仅库存」继续遮蔽，UI 显示直接兑换、规划器却按仅库存拒绝（实测石头缺4）。</p>
+     */
+    private List<String> slotChoiceKeys() {
+        LinkedHashSet<String> keys = new LinkedHashSet<>();
+        if (preferenceKey != null) keys.add(preferenceKey);
+        if (node != null) {
+            for (ItemStack option : node.materialOptions) {
+                ResourceLocation id = ForgeRegistries.ITEMS.getKey(option.getItem());
+                if (id != null) keys.add(id.toString());
+            }
+        }
+        return List.copyOf(keys);
+    }
+
+    /** 与规划器 choiceFor 同口径读取槽位上真实生效的选择：节点键优先，其余变体键次之。 */
+    @Nullable
+    private RecipeChoice effectiveChoice(CraftingPlanPreferences.Snapshot preferences,
+                                         @Nullable String preferenceKey) {
+        if (preferenceKey != null) {
+            RecipeChoice choice = preferences.recipeChoices().get(preferenceKey);
+            if (choice != null) return choice;
+        }
+        if (node != null) {
+            for (ItemStack option : node.materialOptions) {
+                ResourceLocation id = ForgeRegistries.ITEMS.getKey(option.getItem());
+                RecipeChoice choice = id == null ? null
+                        : preferences.recipeChoices().get(id.toString());
+                if (choice != null) return choice;
+            }
+        }
+        return null;
     }
 
     public ItemStack renderCurrentRecipe(GuiGraphics g, PlanTreeNode owner, int x, int y, int w, int h, int mx, int my) {
@@ -330,7 +394,7 @@ public final class RecipeCandidatePanel {
             if (activeTab == Tab.NODE) search.render(g, mouseX, mouseY, 0);
             else g.drawString(font, UiDraw.ellipsize(font, diagLabel, w - 20), x + 10, y + 27, Color.MUTED.value(), false);
             g.flush();
-            if (activeTab == Tab.NODE) { renderNoRecipeRow(g, mouseX, mouseY); renderCandidateCards(g, mouseX, mouseY); }
+            if (activeTab == Tab.NODE) { renderNoRecipeRow(g, mouseX, mouseY); renderDirectBuyRow(g, mouseX, mouseY); renderCandidateCards(g, mouseX, mouseY); }
             else renderDiagnosticsTab(g);
 
             if (RecipeCandidateRules.showsForget(activeTab == Tab.DIAGNOSTICS)) renderForgetButton(g, mouseX, mouseY);
@@ -432,7 +496,29 @@ public final class RecipeCandidatePanel {
         g.drawString(font, UiDraw.ellipsize(font, Component.translatable("rsi.plan.recipe_picker.stock_only").getString(), labelW),
                 noRecipeRect.x() + 22, textY, Color.ERROR.value(), false);
         if (noRecipeSelected) g.drawString(font, current, noRecipeRect.right() - curW - 7, textY, Color.ERROR.value(), false);
-        g.fill(noRecipeRect.x(), rowsTop - 3, noRecipeRect.right(), rowsTop - 2, Color.BORDER.value());
+    }
+
+    /** 「直接兑换」卡片：跳过该物品的制作路线，直接按扩展来源（EMC）兑换。 */
+    private void renderDirectBuyRow(GuiGraphics g, int mx, int my) {
+        if (!RecipeCandidateRules.canChooseStockOnly(node.depth, model.total())) return;
+        boolean hover = directBuyRect.contains(mx, my);
+        PlanUiDraw.card(g, directBuyRect.x(), directBuyRect.y(), directBuyRect.w(), directBuyRect.h(),
+                Color.WARNING_SURFACE.value(), directBuySelected || hover ? Color.WARNING.value() : Color.BORDER.value(),
+                directBuySelected ? Color.WARNING.value() : 0);
+        int textY = PlanUiDraw.textCenterY(font, directBuyRect.y(), directBuyRect.h());
+        int boxY = directBuyRect.y() + (directBuyRect.h() - 10) / 2;
+        g.fill(directBuyRect.x() + 6, boxY, directBuyRect.x() + 16, boxY + 10,
+                directBuySelected ? Color.WARNING.value() : Color.WARNING_SURFACE.value());
+        g.drawString(font, "$", directBuyRect.x() + 8, textY,
+                directBuySelected ? Color.WARNING_SURFACE.value() : Color.WARNING.value(), false);
+        String current = Component.translatable("rsi.plan.recipe_picker.current").getString();
+        String label = Component.translatable("rsi.plan.recipe_picker.direct_buy").getString()
+                + (directBuyInactive ? Component.translatable("rsi.plan.recipe_picker.direct_buy_inactive").getString() : "");
+        int currentW = directBuySelected ? font.width(current) : 0;
+        int labelW = directBuyRect.w() - 22 - (directBuySelected ? currentW + 14 : 7);
+        g.drawString(font, UiDraw.ellipsize(font, label, labelW), directBuyRect.x() + 22, textY, Color.WARNING.value(), false);
+        if (directBuySelected) g.drawString(font, current, directBuyRect.right() - currentW - 7, textY, Color.WARNING.value(), false);
+        g.fill(directBuyRect.x(), rowsTop - 3, directBuyRect.right(), rowsTop - 2, Color.BORDER.value());
     }
 
     private void renderDiagnosticsTab(GuiGraphics g) {
@@ -442,15 +528,6 @@ public final class RecipeCandidatePanel {
         int lineH = font.lineHeight + 1;
         diagScroller.setExtent(lines.size() * lineH, bottom - top);
         g.enableScissor(bounds.x() + 4, top, bounds.x() + bounds.width() - 4, bottom);
-        try {
-            int y = top - diagScroller.offset();
-            for (DiagnosticLine line : lines) {
-                if (y + font.lineHeight > top && y < bottom) {
-                    g.drawString(font, UiDraw.ellipsize(font, line.text(), w - line.indent()), left + line.indent(), y, line.color(), false);
-                }
-                y += lineH;
-            }
-        } finally { g.disableScissor(); }
         UiDraw.scrollbar(g, diagScroller, bounds.x() + bounds.width() - 7, top, Math.max(1, bottom - top), 2, 10,
                 Color.SURFACE.value(), Color.ACCENT.value());
     }
@@ -611,6 +688,7 @@ public final class RecipeCandidatePanel {
         if (activeTab == Tab.DIAGNOSTICS && bookmarkAllRect.contains(x, y)) { onBookmarkAll.run(); return true; }
         if (activeTab != Tab.NODE) return true;
         if (!embedded && noRecipeRect.contains(x, y)) { selectNoRecipe(); return true; }
+        if (!embedded && directBuyRect.contains(x, y)) { selectDirectBuy(); return true; }
         boolean overSearch = embedded ? (y >= bounds.y() + 2 && y < bounds.y() + 20)
                 : (y >= search.getY() - 2 && y < search.getY() + search.getHeight());
         if (overSearch) { search.setFocused(true); search.mouseClicked(x, y, button); return true; }
@@ -686,6 +764,7 @@ public final class RecipeCandidatePanel {
         excludedRecipes.remove(recipeId.toString());
         defaultRecipeId = recipeId.toString();
         noRecipeSelected = false;
+        directBuySelected = false;
         pendingRecipeId = embedded ? recipeId : null;
         if (!embedded) close();
         onSelect.accept(owner, recipeId);
@@ -695,10 +774,10 @@ public final class RecipeCandidatePanel {
         if (!RecipeCandidateRules.canChooseStockOnly(node.depth, model.total())) return;
         boolean cancel = noRecipeSelected;
         noRecipeSelected = !cancel;
+        directBuySelected = false;
         pendingRecipeId = null;
         defaultRecipeId = cancel ? null : RecipeChoice.NoRecipe.INSTANCE.serialize();
-        if (!embedded) CraftingPlanPreferences.saveRecipeChoice(preferencesPath, preferenceKey,
-                cancel ? null : RecipeChoice.NoRecipe.INSTANCE);
+        if (!embedded) saveSlotChoice(cancel ? null : RecipeChoice.NoRecipe.INSTANCE);
         PlanTreeNode owner = node;
         ResourceLocation fallback = owner.step == null ? null : owner.step.recipeId();
         if (!embedded) close();
@@ -706,10 +785,40 @@ public final class RecipeCandidatePanel {
         else onSelect.accept(owner, null);
     }
 
+    /** 切换「直接兑换」约束：激活时跳过制作直接 EMC 兑换，再次点击取消。 */
+    void selectDirectBuy() {
+        if (!RecipeCandidateRules.canChooseStockOnly(node.depth, model.total())) return;
+        boolean cancel = directBuySelected;
+        directBuySelected = !cancel;
+        noRecipeSelected = false;
+        pendingRecipeId = null;
+        defaultRecipeId = cancel ? null : RecipeChoice.DirectBuy.INSTANCE.serialize();
+        if (!embedded) saveSlotChoice(cancel ? null : RecipeChoice.DirectBuy.INSTANCE);
+        PlanTreeNode owner = node;
+        ResourceLocation fallbackRecipe = owner.step == null
+                ? null : owner.step.recipeId();
+        if (!embedded) close();
+        if (cancel && fallbackRecipe != null) {
+            onCancelStockOnly.accept(owner, fallbackRecipe);
+        } else {
+            onSelect.accept(owner, null);
+        }
+    }
+
+    /** 槽位级哨兵策略（仅库存/直接兑换）写入全部变体键；取消时全部移除。 */
+    private void saveSlotChoice(@Nullable RecipeChoice choice) {
+        for (String key : slotChoiceKeys()) {
+            CraftingPlanPreferences.saveRecipeChoice(preferencesPath, key, choice);
+        }
+    }
+
     private void forgetPreference() {
         PlanTreeNode owner = node;
-        pendingRecipeId = null; defaultRecipeId = null; noRecipeSelected = false;
-        if (!embedded) CraftingPlanPreferences.saveRecipeChoice(preferencesPath, preferenceKey, (RecipeChoice) null);
+        pendingRecipeId = null;
+        defaultRecipeId = null;
+        noRecipeSelected = false;
+        directBuySelected = false;
+        if (!embedded) saveSlotChoice(null);
         if (!embedded) close();
         onForgetPreference.accept(owner);
     }

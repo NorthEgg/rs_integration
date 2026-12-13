@@ -234,7 +234,6 @@ public final class PreviewInventorySyncManager {
         final PreviewInventoryModel model;
         final MaterialSourceSelection materialSources;
         final boolean watchesContainers;
-        final boolean unresolvedDemands;
         final Map<IngredientKey, Long> stored = new HashMap<>();
         final Map<IngredientKey, Long> local = new HashMap<>();
         final Map<IngredientKey, Long> derived = new HashMap<>();
@@ -274,7 +273,6 @@ public final class PreviewInventorySyncManager {
             this.requestId = requestId;
             this.model = new PreviewInventoryModel(plan);
             this.allocatedInputs = PlanningStateValidator.requiredInitialSupply(plan.graph());
-            this.unresolvedDemands = plan.graph().hasUnresolvedDemands();
             plan.graph().visitExtensionAllocations((id, stack, count) ->
                     plannedExternal.add(new RegisteredMaterialSources.Share(id, StackKey.of(stack, true), count)));
             this.watchesContainers = model.itemTypes().contains(Items.WATER_BUCKET)
@@ -376,8 +374,12 @@ public final class PreviewInventorySyncManager {
         }
 
         private void refreshExtensionStock(ServerPlayer player, boolean periodic) {
-            boolean needed = !plannedExternal.isEmpty() || unresolvedDemands || model.keys().stream()
-                    .anyMatch(key -> physicalAmount(key) < model.requiredAmount(key));
+            // 只为已确认的外部分配与「规划时已满足、之后实物掉落」的缺口询价。
+            // 规划时已判缺料的行不得用扩展来源报价折算成「可用」：规划器可能因
+            // 「仅使用库存」等约束拒绝了这些供料，watch 再报出来会让缺料行显示成
+            // 有库存（实测石头挂约束后缺 8 显示成库存 8、缺料提示被报价盖掉）。
+            boolean needed = !plannedExternal.isEmpty() || model.keys().stream().anyMatch(key ->
+                    physicalAmount(key) < model.requiredAmount(key) && !model.missingAtPreview(key));
             if (!needed) {
                 extensionStock = RegisteredMaterialSources.StockSnapshot.EMPTY;
                 extensionStockCaptured = false;
@@ -412,19 +414,6 @@ public final class PreviewInventorySyncManager {
             Map<IngredientKey, Long> fresh = new HashMap<>();
             for (var share : shares) {
                 fresh.merge(IngredientKey.of(share.key().toStack()), share.count(), SaturatingLongMath::add);
-            }
-            if (unresolvedDemands) {
-                // 仅用于展示的缺料也可能与已确认的输入共用额度。
-                if (shares == plannedExternal) plannedExternal.forEach(budget::retain);
-                for (IngredientKey key : model.keys()) {
-                    long have = SaturatingLongMath.add(physicalAmount(key), fresh.getOrDefault(key, 0L));
-                    long gap = model.requiredAmount(key) - have;
-                    if (gap <= 0L) continue;
-                    var exact = StackKey.of(key.stack(1), true);
-                    for (var offer : budget.take(exact, gap)) {
-                        fresh.merge(key, offer.count(), SaturatingLongMath::add);
-                    }
-                }
             }
             replace(external, fresh);
         }

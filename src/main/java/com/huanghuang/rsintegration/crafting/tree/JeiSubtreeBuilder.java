@@ -62,40 +62,61 @@ public final class JeiSubtreeBuilder {
                         ignored -> selectableIngredients(recipe));
                 boolean[] used = new boolean[ingredients.size()];
                 for (PlanTreeNode child : node.children) {
-                    for (int i = 0; i < ingredients.size(); i++) {
-                        if (used[i]) continue;
-                        Ingredient ing = ingredients.get(i);
-                        if (ing.isEmpty() || ing.getItems().length <= 1) continue;
-                        if (ing.test(child.displayStack)) {
-                            child.ingredient = ing;
-                            child.materialLockKey = MaterialLocks.key(node.step.recipeId(), ing);
-                            child.materialOptions = Arrays.stream(ing.getItems())
-                                    .filter(stack -> stack != null && !stack.isEmpty())
-                                    .map(stack -> stack.copyWithCount(1)).toList();
-                            ItemStack locked = materialLocks.get(child.materialLockKey);
-                            child.lockedMaterial = locked == null
-                                    || !ItemStack.isSameItemSameTags(locked, child.displayStack)
-                                    || !ing.test(locked)
-                                    ? null : locked.copyWithCount(1);
-                            if (CraftExecutionPolicy.requiresBoundMachine(recipe, node.step.modType())) {
-                                Component hint = Component.translatable(
-                                        "rsi.plan.machine_single_variant");
-                                if (!child.hints.contains(hint)) {
-                                    List<Component> hints = new ArrayList<>(child.hints);
-                                    hints.add(hint);
-                                    child.hints = List.copyOf(hints);
-                                }
-                            }
-                            used[i] = true;
-                            break;
+                    int matched = matchPort(ingredients, used, child.displayStack);
+                    // 同一槽位的需求可能被拆成多行（实物、存储网络、EMC 各供一部分），
+                    // 这些行共用同一个材料锁键；matchPort 会回退到已匹配的槽位，
+                    // 否则第 2 行起没有候选可选，界面表现为“再切换材质失效”。
+                    if (matched < 0) continue;
+                    Ingredient ing = ingredients.get(matched);
+                    child.ingredient = ing;
+                    child.materialLockKey = MaterialLocks.key(node.step.recipeId(), ing);
+                    child.materialOptions = Arrays.stream(ing.getItems())
+                            .filter(stack -> stack != null && !stack.isEmpty())
+                            .map(stack -> stack.copyWithCount(1)).toList();
+                    ItemStack locked = materialLocks.get(child.materialLockKey);
+                    // 锁定的材质可能因缺料尚未成为实际供料变体（displayStack 仍是旧变体）：
+                    // 只要配料槽位接受该材质就视为锁定生效，详情面板才能显示锁定材质，
+                    // 玩家也才能通过“恢复默认”解除目标材质上的配方/仅库存偏好。
+                    child.lockedMaterial = locked == null || !ing.test(locked)
+                            ? null : locked.copyWithCount(1);
+                    if (CraftExecutionPolicy.requiresBoundMachine(recipe, node.step.modType())) {
+                        Component hint = Component.translatable(
+                                "rsi.plan.machine_single_variant");
+                        if (!child.hints.contains(hint)) {
+                            List<Component> hints = new ArrayList<>(child.hints);
+                            hints.add(hint);
+                            child.hints = List.copyOf(hints);
                         }
                     }
+                    used[matched] = true;
                 }
             }
         }
         for (PlanTreeNode child : node.children) {
             enrichRecursive(child, recipes, materialLocks, ingredientsByRecipe);
         }
+    }
+
+    /**
+     * 为一行子节点选择配料槽位：优先未使用的槽位；若整条配料都已匹配过
+     * （同一槽位被拆成多行），回退到已匹配槽位，使这些行共享同一个材料锁键。
+     */
+    static int matchPort(List<Ingredient> ingredients, boolean[] used, ItemStack stack) {
+        for (int i = 0; i < ingredients.size(); i++) {
+            if (used[i]) continue;
+            if (accepts(ingredients.get(i), stack)) return i;
+        }
+        for (int i = 0; i < ingredients.size(); i++) {
+            if (accepts(ingredients.get(i), stack)) return i;
+        }
+        return -1;
+    }
+
+    /** 只有多候选配料才需要轮播与材料锁，单候选直接跳过。 */
+    private static boolean accepts(Ingredient ingredient, ItemStack stack) {
+        return ingredient != null && !ingredient.isEmpty()
+                && ingredient.getItems().length > 1
+                && ingredient.test(stack);
     }
 
     /** Malum 等配方的原版材料列表为空时，改用服务端规划采用的处理器材料。 */

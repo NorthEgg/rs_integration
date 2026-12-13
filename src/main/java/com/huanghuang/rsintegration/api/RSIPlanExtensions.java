@@ -24,7 +24,7 @@ public final class RSIPlanExtensions {
         void onPlan(Context context, Consumer<Decoration> publish);
     }
 
-    public enum Source { INVENTORY, STORAGE_NETWORK, BACKPACKS }
+    public enum Source { INVENTORY, STORAGE_NETWORK, BACKPACKS, PROJECTE_EMC }
 
     public record Network(String backendId, String networkId) {}
 

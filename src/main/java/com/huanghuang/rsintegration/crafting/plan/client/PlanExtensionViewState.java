@@ -65,6 +65,7 @@ public final class PlanExtensionViewState {
         if (selection.inventory()) sources.add(Source.INVENTORY);
         if (selection.storageNetwork()) sources.add(Source.STORAGE_NETWORK);
         if (selection.backpacks()) sources.add(Source.BACKPACKS);
+        if (selection.projecteEmc()) sources.add(Source.PROJECTE_EMC);
         List<Material> materials = plan.graph() == null ? List.of() : plan.materials().entrySet().stream()
                 .filter(entry -> !entry.getKey().stack(1).isEmpty())
                 .map(entry -> new Material(key(entry.getKey().stack(1)), entry.getValue().needed(),

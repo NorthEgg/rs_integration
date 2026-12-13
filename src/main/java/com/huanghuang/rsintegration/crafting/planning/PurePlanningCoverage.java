@@ -61,7 +61,7 @@ public final class PurePlanningCoverage {
                     MaterialRef material = input.alternatives().get(i);
                     if (++checkedMaterials > 4096 || System.nanoTime() >= deadlineNanos) return new Probe(material, Status.UNCERTAIN);
                     ResourceLocation forced = ForcedRecipeGraphProjector.forcedRecipeFor(material, forcedRecipes);
-                    if (forced == null && preferences.isNoRecipe(material)) continue;
+                    if (forced == null && (preferences.isNoRecipe(material) || preferences.isDirectBuy(material))) continue;
                     if (incompleteOutputs.contains(material.itemId())
                             && (forced == null || !graph.recipesById().containsKey(forced))) return new Probe(material, Status.GAP);
                     for (RecipeNode producer : ImmutableRecipeGraphProjector.candidates(

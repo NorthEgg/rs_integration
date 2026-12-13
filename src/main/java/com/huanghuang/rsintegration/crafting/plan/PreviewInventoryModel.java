@@ -64,6 +64,9 @@ public final class PreviewInventoryModel {
     public boolean tracks(IngredientKey key) { return indices.containsKey(key); }
     public long requiredAmount(IngredientKey key) { return required.getOrDefault(key, 0L); }
 
+    /** 规划时已判缺料的行；这些缺口不能被扩展来源报价折算成「可用」。 */
+    public boolean missingAtPreview(IngredientKey key) { return missingAtPreview.containsKey(key); }
+
     /** amount 是所有可用来源合并后的绝对数量，不是增减量。 */
     public void update(IngredientKey key, long amount) {
         if (!tracks(key)) return;

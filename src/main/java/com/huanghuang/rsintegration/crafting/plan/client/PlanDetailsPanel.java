@@ -15,6 +15,11 @@ import com.huanghuang.rsintegration.crafting.plan.PlanMaterialBill;
 import com.huanghuang.rsintegration.crafting.plan.PlanOutcome;
 import com.huanghuang.rsintegration.crafting.plan.PlanResponse;
 import com.huanghuang.rsintegration.crafting.plan.PlanStep;
+import com.huanghuang.rsintegration.config.PlanUiConfig.Color;
+import com.huanghuang.rsintegration.crafting.MachineSelectionMode;
+import com.huanghuang.rsintegration.crafting.MaterialSourceSelection;
+import com.huanghuang.rsintegration.crafting.consumption.DemandRole;
+import com.huanghuang.rsintegration.crafting.model.IngredientKey;
 import com.huanghuang.rsintegration.crafting.tree.PlanTreeNode;
 import com.huanghuang.rsintegration.crafting.tree.RecipePreviewRenderer;
 import com.huanghuang.rsintegration.crafting.ui.PlanFlatEditBox;
@@ -72,7 +77,11 @@ public final class PlanDetailsPanel {
             String destLabel, boolean destToPlayer, Runnable toggleDest, Runnable cycleStorage, boolean canCycleStorage,
             boolean showSourcesAndMachines, String sourcesSummary, boolean sourcesOpen, Runnable toggleSources,
             String machineSummary, int readyMachines, int totalMachines, boolean machinesOpen,
-            boolean canOpenMachineGui, Runnable toggleMachines, Runnable openMachineGui
+            boolean canOpenMachineGui, Runnable toggleMachines, Runnable openMachineGui,
+            boolean budgetEscalation, Runnable toggleBudgetEscalation,
+            int noRecipeCount, Runnable clearNoRecipe,
+            int directBuyCount, Runnable clearDirectBuy,
+            boolean autoSellLeftovers, Runnable toggleAutoSellLeftovers
     ) {}
 
     public record Bounds(int x, int y, int width, int height) {
@@ -263,10 +272,17 @@ public final class PlanDetailsPanel {
     private void bindRecipes() {
         if (node == null) return;
         List<VariantRow> list = new ArrayList<>();
-        list.add(new VariantRow(ItemStack.EMPTY, text("auto_material").getString(), text("material_scope").getString(), Color.MUTED));
-        for (ItemStack opt : node.materialOptions) {
-            list.add(new VariantRow(opt, opt.getHoverName().getString(), BuiltInRegistries.ITEM.getKey(opt.getItem()).toString(),
-                    ItemStack.isSameItemSameTags(opt, node.displayStack) ? Color.ACCENT : Color.TEXT));
+        list.add(new VariantRow(ItemStack.EMPTY, text("auto_material").getString(),
+                text("material_scope").getString(), Color.MUTED));
+        // 当前材质的判定优先用锁定材质：锁定材质缺料时供料变体（displayStack）
+        // 仍是旧变体，按 displayStack 高亮会让切换看起来没有生效。
+        ItemStack currentReference = node.lockedMaterial != null && !node.lockedMaterial.isEmpty()
+                ? node.lockedMaterial : node.displayStack;
+        for (ItemStack option : node.materialOptions) {
+            boolean current = ItemStack.isSameItemSameTags(option, currentReference);
+            list.add(new VariantRow(option, option.getHoverName().getString(),
+                    BuiltInRegistries.ITEM.getKey(option.getItem()).toString(),
+                    current ? Color.ACCENT : Color.TEXT));
         }
         variantRows = List.copyOf(list);
         PlanTreeNode ctx = candidateContext.apply(node);
@@ -585,6 +601,49 @@ public final class PlanDetailsPanel {
                             PlanTooltips.body(ctrl.destToPlayer() ? "rsi.plan.tooltip.output_player_desc" : "rsi.plan.tooltip.output_storage_desc"),
                             PlanTooltips.hint(ctrl.canCycleStorage() ? "rsi.plan.output.tooltip" : "rsi.plan.output.tooltip_single")));
             cy += rowH + 4;
+
+            // 规划预算升级：撞限后自动加大搜索预算重试，保留完整制作分支。
+            chrome.label(g, Component.translatable("rsi.plan.workspace.budget_escalation").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+            String be = Component.translatable(ctrl.budgetEscalation() ? "rsi.plan.budget_escalation.on" : "rsi.plan.budget_escalation.off").getString();
+            drawConfigBtn(g, be, cx, cy, cw, rowH, ctrl.budgetEscalation(), true, ctrl.budgetEscalation() ? Color.ACCENT : Color.TEXT, mx, my, ctrl.toggleBudgetEscalation(), null, ct, cb);
+            hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, PlanTooltips.of(
+                    PlanTooltips.keyValueTitle(ChatFormatting.AQUA, "rsi.plan.workspace.budget_escalation", be),
+                    PlanTooltips.body("rsi.plan.budget_escalation.tooltip")));
+            cy += rowH + 4;
+
+            // 自动售出：任务收尾把中间产物余料卖回 ProjectE 换 EMC（有代价操作，缺省关）。
+            if (MaterialSourceSelection.projecteAvailable()) {
+                chrome.label(g, Component.translatable("rsi.plan.workspace.auto_sell").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+                String as = Component.translatable(ctrl.autoSellLeftovers() ? "rsi.plan.auto_sell.on" : "rsi.plan.auto_sell.off").getString();
+                drawConfigBtn(g, as, cx, cy, cw, rowH, ctrl.autoSellLeftovers(), true, ctrl.autoSellLeftovers() ? Color.ACCENT : Color.TEXT, mx, my, ctrl.toggleAutoSellLeftovers(), null, ct, cb);
+                hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, PlanTooltips.of(
+                        PlanTooltips.keyValueTitle(ChatFormatting.AQUA, "rsi.plan.workspace.auto_sell", as),
+                        PlanTooltips.body("rsi.plan.auto_sell.tooltip")));
+                cy += rowH + 4;
+            }
+
+            // 一键清除全部「仅使用库存」约束：历次误点的硬约束会逐级禁用 EMC 补料，
+            // 表现为「EMC 有价却缺料」，批量解除比逐节点恢复默认更直接。
+            chrome.label(g, Component.translatable("rsi.plan.workspace.no_recipe").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+            drawConfigBtn(g, Component.translatable("rsi.plan.no_recipe.clear").getString()
+                            + (ctrl.noRecipeCount() > 0 ? " (" + ctrl.noRecipeCount() + ")" : ""),
+                    cx, cy, cw, rowH, false, ctrl.noRecipeCount() > 0,
+                    ctrl.noRecipeCount() > 0 ? Color.WARNING : Color.DISABLED, mx, my, ctrl.clearNoRecipe(), null, ct, cb);
+            hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, PlanTooltips.of(
+                    PlanTooltips.keyValueTitle(ChatFormatting.AQUA, "rsi.plan.workspace.no_recipe", String.valueOf(ctrl.noRecipeCount())),
+                    PlanTooltips.body("rsi.plan.no_recipe.tooltip")));
+            cy += rowH + 4;
+
+            // 一键清除全部「直接兑换」约束：误点的约束会让物品跳过制作直接 EMC 兑换。
+            chrome.label(g, Component.translatable("rsi.plan.workspace.direct_buy").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+            drawConfigBtn(g, Component.translatable("rsi.plan.direct_buy.clear").getString()
+                            + (ctrl.directBuyCount() > 0 ? " (" + ctrl.directBuyCount() + ")" : ""),
+                    cx, cy, cw, rowH, false, ctrl.directBuyCount() > 0,
+                    ctrl.directBuyCount() > 0 ? Color.WARNING : Color.DISABLED, mx, my, ctrl.clearDirectBuy(), null, ct, cb);
+            hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, PlanTooltips.of(
+                    PlanTooltips.keyValueTitle(ChatFormatting.AQUA, "rsi.plan.workspace.direct_buy", String.valueOf(ctrl.directBuyCount())),
+                    PlanTooltips.body("rsi.plan.direct_buy.tooltip")));
+            cy += rowH + 4;
         }
         if (ctrl.showSourcesAndMachines()) {
             chrome.label(g, Component.translatable("rsi.plan.sources.label").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
@@ -620,6 +679,8 @@ public final class PlanDetailsPanel {
 
     private int renderLeftoversSection(GuiGraphics g, int ix, int cy, int iw, int ct, int cb) {
         chrome.label(g, Component.translatable("rsi.plan.workspace.leftovers").getString(), ix, cy, iw - 44, Color.TEXT);
+        // 「卖回EMC」手动入口在任务完成聊天消息（/rsi_sellback）；执行后计划窗口即关闭，
+        // 重开时余料已被当作库存重新规划，托盘按钮对应的场景基本不会出现，故不在此提供。
         String ar = Component.translatable("rsi.plan.workspace.auto_return").getString();
         chrome.label(g, ar, ix + iw - font.width(ar), cy, font.width(ar) + 2, Color.MUTED);
         cy += 12;
@@ -823,18 +884,36 @@ public final class PlanDetailsPanel {
     private int renderNodeActions(GuiGraphics g, boolean isCraft, int ix, int cy, int iw, int ct, int cb, int mx, int my) {
         boolean hasCycle = node.containsCycle();
         int candCount = recipes.totalCandidates();
-        if (node.depth > 0 && !hasCycle && !node.referenceOnly && (isCraft || candCount > 0 || recipes.stockOnlySelected())) {
+        if (node.depth > 0 && !hasCycle && !node.referenceOnly
+                && (isCraft || candCount > 0 || recipes.stockOnlySelected() || recipes.directBuySelected())) {
             boolean stockOnly = recipes.stockOnlySelected();
             int half = (iw - 3) / 2;
-            drawBtn(g, text("craft").getString(), ix, cy, half, 17, !stockOnly, !waiting.getAsBoolean(), mx, my, recipes::resumeCrafting, null, ct, cb);
+            drawBtn(g, text("craft").getString(), ix, cy, half, 17, !stockOnly && !recipes.directBuySelected(), !waiting.getAsBoolean(), mx, my, recipes::resumeCrafting, null, ct, cb);
             hitLayer.addClippedTip(ix, cy, half, 17, ct, cb, PlanTooltips.of(PlanTooltips.title(ChatFormatting.AQUA, "rsi.plan.details.craft"),
-                    PlanTooltips.body("rsi.plan.tooltip.policy_craft"), PlanTooltips.hint(!stockOnly ? "rsi.plan.tooltip.policy_craft_active" : "rsi.plan.tooltip.policy_craft_hint")));
+                    PlanTooltips.body("rsi.plan.tooltip.policy_craft"), PlanTooltips.hint(!stockOnly && !recipes.directBuySelected() ? "rsi.plan.tooltip.policy_craft_active" : "rsi.plan.tooltip.policy_craft_hint")));
             drawBtn(g, text("stock").getString(), ix + half + 3, cy, iw - half - 3, 17, stockOnly, !waiting.getAsBoolean(), mx, my,
                     () -> { if (!stockOnly) recipes.selectNoRecipe(); }, null, ct, cb);
             hitLayer.addClippedTip(ix + half + 3, cy, iw - half - 3, 17, ct, cb, PlanTooltips.of(
                     PlanTooltips.title(stockOnly ? ChatFormatting.GOLD : ChatFormatting.AQUA, "rsi.plan.details.stock"),
                     PlanTooltips.body("rsi.plan.tooltip.policy_stock"), PlanTooltips.hint(stockOnly ? "rsi.plan.tooltip.policy_stock_active" : "rsi.plan.tooltip.policy_stock_hint")));
             cy += 21;
+            // 「直接兑换」：跳过该物品的制作路线，直接按扩展来源（EMC）兑换；
+            // 仅在安装 ProjectE（存在扩展来源）时提供，避免无报价环境下误点导致永久缺料。
+            if (MaterialSourceSelection.projecteAvailable()) {
+                boolean directBuy = recipes.directBuySelected();
+                boolean directBuyInactive = recipes.directBuyInactive();
+                drawBtn(g, text("direct_buy").getString() + (directBuyInactive ? " *" : ""),
+                        ix, cy, iw, 17, directBuy, !waiting.getAsBoolean(), mx, my, recipes::selectDirectBuy, null, ct, cb);
+                List<Component> directTip = new ArrayList<>(PlanTooltips.of(
+                        PlanTooltips.title(directBuy ? ChatFormatting.GOLD : ChatFormatting.AQUA, "rsi.plan.details.direct_buy"),
+                        PlanTooltips.body("rsi.plan.tooltip.policy_direct_buy"),
+                        PlanTooltips.hint(directBuy
+                                ? "rsi.plan.tooltip.policy_direct_buy_active"
+                                : "rsi.plan.tooltip.policy_direct_buy_hint")));
+                if (directBuyInactive) directTip.add(PlanTooltips.hint("rsi.plan.tooltip.policy_direct_buy_inactive"));
+                hitLayer.addClippedTip(ix, cy, iw, 17, ct, cb, directTip);
+                cy += 21;
+            }
         }
         boolean canMat = node.materialLockKey != null && node.materialOptions.size() > 1;
         boolean canRec = !hasCycle && !node.referenceOnly && (candCount > 0 || recipes.canForgetPreference());
@@ -958,8 +1037,18 @@ public final class PlanDetailsPanel {
                     PlanTooltips.title(canForget ? ChatFormatting.AQUA : ChatFormatting.GRAY, "rsi.plan.recipe_picker.forget"),
                     PlanTooltips.body(canForget ? "rsi.plan.tooltip.forget_preference" : "rsi.plan.tooltip.forget_preference_empty")));
         } else {
-            drawBtn(g, text("back_step").getString(), ix, top, iw, 18, false, true, mx, my, backFn, null, y, y + h);
-            hitLayer.addClippedTip(ix, top, iw, 18, y, y + h, backTip);
+            // 变体页也要提供“恢复默认”：切换材质时若目标变体挂着「仅使用库存」
+            // 硬约束（EMC 不供料），这是解除约束的唯一入口，不能只在配方页提供。
+            String forgetLabel = Component.translatable("rsi.plan.recipe_picker.forget").getString();
+            int forgetW = Math.min(Math.max(32, font.width(forgetLabel) + 12), Math.max(48, iw * 2 / 5));
+            int backW = Math.max(20, iw - forgetW - 4);
+            boolean canForget = recipes.canForgetPreference() && !waiting.getAsBoolean();
+            drawBtn(g, text("back_step").getString(), ix, top, backW, 18, false, true, mx, my, backFn, null, y, y + h);
+            hitLayer.addClippedTip(ix, top, backW, 18, y, y + h, backTip);
+            drawBtn(g, forgetLabel, ix + backW + 4, top, forgetW, 18, false, canForget, mx, my, recipes::forgetCurrentPreference, null, y, y + h);
+            hitLayer.addClippedTip(ix + backW + 4, top, forgetW, 18, y, y + h, PlanTooltips.of(
+                    PlanTooltips.title(canForget ? ChatFormatting.AQUA : ChatFormatting.GRAY, "rsi.plan.recipe_picker.forget"),
+                    PlanTooltips.body(canForget ? "rsi.plan.tooltip.forget_preference" : "rsi.plan.tooltip.forget_preference_empty")));
         }
         top += 22;
         if (!previewFailure.isEmpty()) top = drawErrorBanner(g, cleanMessage(previewFailure.get(0)), ix, top, iw) + 4;

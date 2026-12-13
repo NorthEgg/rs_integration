@@ -1,7 +1,7 @@
 package com.huanghuang.rsintegration.config;
 
-/** 配置项默认值与范围边界常量叶节点，供主配置规格与各领域配置记录共享，消除双向环。 */
-final class ConfigDefaults {
+/** 配置项默认值与范围边界常量叶节点，供主配置规格、各领域配置记录与规划层共享，消除双向环。 */
+public final class ConfigDefaults {
     private ConfigDefaults() {}
 
     // CraftingPlanningConfig
@@ -18,16 +18,19 @@ final class ConfigDefaults {
     static final int MAX_QUEUE_CAPACITY = 1_024;
     static final int DEFAULT_QUEUE_CAPACITY = 64;
     static final int MIN_SEARCH_STATES = 256;
-    static final int MAX_SEARCH_STATES = 262_144;
+    // 深链配方图（如转化桌 → 转化台 → 哲人石/暗物质链）单次搜索可能展开百万级状态，
+    // 上限放宽到 4M 供玩家按机器性能自行取舍；规划在独立线程执行，不卡主线程。
+    public static final int MAX_SEARCH_STATES = 4_194_304;
     static final int DEFAULT_SEARCH_STATES = 65_536;
     static final int MIN_MEMOIZED_FAILURES = 0;
-    static final int MAX_MEMOIZED_FAILURES = 65_536;
+    public static final int MAX_MEMOIZED_FAILURES = 262_144;
     static final int DEFAULT_MEMOIZED_FAILURES = 8_192;
     static final int MIN_DEMAND_TREE_NODES = 64;
     static final int MAX_DEMAND_TREE_NODES = 4_096;
     static final int DEFAULT_DEMAND_TREE_NODES = 512;
     static final int MIN_PURE_TIMEOUT_MS = 50;
-    static final int MAX_PURE_TIMEOUT_MS = 5_000;
+    // 时间预算默认仍是 1500ms；上限放宽到 60s——状态数上限调大后，时间预算才是真正的瓶颈。
+    public static final int MAX_PURE_TIMEOUT_MS = 60_000;
     static final int DEFAULT_PURE_TIMEOUT_MS = 1_500;
     static final int MIN_TYPED_PREVIEW_TIMEOUT_MS = 10;
     static final int MAX_TYPED_PREVIEW_TIMEOUT_MS = 10_000;

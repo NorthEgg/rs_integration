@@ -239,6 +239,30 @@ class PreviewInventorySyncManagerTest extends BootstrapTest {
     }
 
     @Test
+    void failedPlanShortagesAreNotQuotedIntoAvailableRows() {
+        var stone = new ItemStack(Items.STONE);
+        var exact = StackKey.of(stone, true);
+        // 复现实测场景：同一物品在两处需求（根槽位 4 + 中间配方输入 4）共缺 8，
+        // 计划因「仅使用库存」等约束判缺；EMC 报价充足也不能把缺口折算成可用。
+        var unresolved = List.of(
+                new PlanGraphView.UnresolvedView(-1, 0, stone, 4),
+                new PlanGraphView.UnresolvedView(0, 0, stone, 4));
+        var failed = plan(List.of(), unresolved, Map.of());
+        var fixture = new Fixture(true, stone, failed);
+        try (var local = mockStatic(MaterialSources.class);
+             var sources = mockStatic(RegisteredMaterialSources.class)) {
+            local.when(() -> MaterialSources.countInventoryForTypes(fixture.player, Set.of(Items.STONE))).thenReturn(Map.of());
+            fixture.start();
+            sources.verifyNoInteractions();
+            assertTrue(fixture.state.external.isEmpty(), "规划时已判缺料的行不得被扩展来源报价填充");
+            var entry = fixture.sent.get(0).entries().get(0);
+            assertEquals(0L, entry.available());
+            assertEquals(8L, entry.missing());
+            assertEquals(PreviewInventoryModel.Status.MISSING, fixture.sent.get(0).status());
+        }
+    }
+
+    @Test
     void nativePreviewStartsQuotingOnlyWhenAnInventoryEventShowsAShortage() {
         var iron = new ItemStack(Items.IRON_INGOT);
         var exact = StackKey.of(iron, true);
@@ -433,17 +457,23 @@ class PreviewInventorySyncManagerTest extends BootstrapTest {
         }
 
         Fixture(boolean subscribed, ItemStack input, long required, long available) {
+            this(subscribed, input, plan(List.of(initial(input, required)), List.of(), Map.of()));
+            List<StoredItem> items = available == 0 ? List.of() : List.of(
+                    new StoredItem(StorageItemKey.fromItemStack(REFERENCE.backendId(), input), available));
+            when(endpoint.snapshot(player, Set.of(input.getItem()))).thenReturn(
+                    StorageSnapshotResult.success(new StorageSnapshot(REFERENCE.backendId(), items)));
+        }
+
+        Fixture(boolean subscribed, ItemStack input, PlanResponse customPlan) {
             when(endpoint.session()).thenReturn(storage);
             when(endpoint.isAvailable()).thenReturn(true);
             when(storage.reference()).thenReturn(REFERENCE);
             when(storage.hasPermission(player, StoragePermission.VIEW)).thenReturn(true);
             when(subscription.isValid()).thenReturn(true);
             when(storage.subscribeItemChanges(any())).thenReturn(subscribed ? Optional.of(subscription) : Optional.empty());
-            List<StoredItem> items = available == 0 ? List.of() : List.of(
-                    new StoredItem(StorageItemKey.fromItemStack(REFERENCE.backendId(), input), available));
             when(endpoint.snapshot(player, Set.of(input.getItem()))).thenReturn(
-                    StorageSnapshotResult.success(new StorageSnapshot(REFERENCE.backendId(), items)));
-            state = new PreviewInventorySyncManager.Session(plan(List.of(initial(input, required)), List.of(), Map.of()), 10, 0);
+                    StorageSnapshotResult.success(new StorageSnapshot(REFERENCE.backendId(), List.of())));
+            state = new PreviewInventorySyncManager.Session(customPlan, 10, 0);
             state.watchId = 11;
         }
 
